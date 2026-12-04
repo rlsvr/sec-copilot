@@ -10,11 +10,12 @@ from app.rag import RagService, _is_timeout
 
 def test_retrieval_threshold_routes_to_no_results():
     store = Mock()
-    store.embeddings.embed_query.return_value = [0.0]
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
     store.similarity_search_with_score_by_vector.return_value = [
         (Document(page_content="irrelevant", metadata={}), 0.9)
     ]
-    service = RagService(store, Mock(), top_k=4, score_threshold=0.25)
+    service = RagService(store, embeddings, Mock(), top_k=4, score_threshold=0.25)
     result = service.ask("unrelated")
     assert result["documents"] == []
     assert "No relevant" in result["answer"]
@@ -22,12 +23,13 @@ def test_retrieval_threshold_routes_to_no_results():
 
 def test_retrieval_and_generation_happy_path_with_text_blocks():
     store = Mock()
-    store.embeddings.embed_query.return_value = [0.0]
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
     doc = Document(page_content="Supplier concentration risks.", metadata={"document_id": "nvda-risk"})
     store.similarity_search_with_score_by_vector.return_value = [(doc, 0.1)]
     model = Mock()
     model.return_value.content = ["Supplier exposure: ", {"text": "capacity constraints."}]
-    service = RagService(store, model, top_k=3, score_threshold=0.25)
+    service = RagService(store, embeddings, model, top_k=3, score_threshold=0.25)
 
     result = service.ask("What are the risks?", ticker="NVDA")
 
@@ -40,20 +42,22 @@ def test_retrieval_and_generation_happy_path_with_text_blocks():
 
 def test_storage_failure_is_not_model_failure():
     store = Mock()
-    store.embeddings.embed_query.return_value = [0.0]
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
     store.similarity_search_with_score_by_vector.side_effect = OSError("database offline")
-    service = RagService(store, Mock(), top_k=4, score_threshold=0.25)
+    service = RagService(store, embeddings, Mock(), top_k=4, score_threshold=0.25)
     with pytest.raises(StorageError):
         service.ask("question")
 
 
 def test_wrapped_embedding_timeout_maps_to_model_timeout():
     store = Mock()
+    embeddings = Mock()
     timeout_type = type("ReadTimeout", (type("TimeoutException", (Exception,), {}),), {})
     error = RuntimeError("wrapper")
     error.__cause__ = timeout_type()
-    store.embeddings.embed_query.side_effect = error
-    service = RagService(store, Mock(), top_k=4, score_threshold=0.25)
+    embeddings.embed_query.side_effect = error
+    service = RagService(store, embeddings, Mock(), top_k=4, score_threshold=0.25)
     with pytest.raises(ModelTimeoutError):
         service.ask("question")
 
@@ -66,25 +70,27 @@ def test_httpx_timeout_subclass_is_detected_by_mro():
 
 def test_model_timeout_maps_to_model_timeout():
     store = Mock()
-    store.embeddings.embed_query.return_value = [0.0]
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
     store.similarity_search_with_score_by_vector.return_value = [
         (Document(page_content="match", metadata={}), 0.1)
     ]
     model = FakeListChatModel(responses=["ok"])
     model._generate = Mock(side_effect=TimeoutError("late"))
-    service = RagService(store, model, top_k=4, score_threshold=0.25)
+    service = RagService(store, embeddings, model, top_k=4, score_threshold=0.25)
     with pytest.raises(ModelTimeoutError):
         service.ask("question")
 
 
 def test_model_failure_maps_to_invocation_error():
     store = Mock()
-    store.embeddings.embed_query.return_value = [0.0]
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
     store.similarity_search_with_score_by_vector.return_value = [
         (Document(page_content="match", metadata={}), 0.1)
     ]
     model = FakeListChatModel(responses=["ok"])
     model._generate = Mock(side_effect=RuntimeError("offline"))
-    service = RagService(store, model, top_k=4, score_threshold=0.25)
+    service = RagService(store, embeddings, model, top_k=4, score_threshold=0.25)
     with pytest.raises(ModelInvocationError):
         service.ask("question")

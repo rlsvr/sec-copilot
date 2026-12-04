@@ -1,6 +1,7 @@
 from typing import Any, TypedDict
 
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.vectorstores import VectorStore
@@ -33,14 +34,29 @@ class RagService:
     def __init__(
         self,
         vector_store: VectorStore,
+        embeddings: Embeddings,
         chat_model: BaseChatModel,
         top_k: int,
         score_threshold: float,
     ):
         self.vector_store = vector_store
+        self.embeddings = embeddings
         self.chat_model = chat_model
         self.top_k = top_k
         self.score_threshold = score_threshold
+        self.prompt = ChatPromptTemplate.from_messages(
+            [
+                (
+                    "system",
+                    (
+                        "Answer using only the supplied SEC filing excerpts. If they do not support an answer, "
+                        "say so. Distinguish facts from management claims, mention differing periods when relevant, "
+                        "and do not provide investment advice. Cite source IDs inline.\n\nContext:\n{context}"
+                    ),
+                ),
+                ("human", "{question}"),
+            ]
+        )
         graph = StateGraph(RagState)
         graph.add_node("retrieve", self._retrieve)
         graph.add_node("generate", self._generate)
@@ -54,7 +70,7 @@ class RagService:
     def _retrieve(self, state: RagState) -> dict[str, Any]:
         filters = {"ticker": state["ticker"].upper()} if state.get("ticker") else None
         try:
-            query_vector = self.vector_store.embeddings.embed_query(state["question"])
+            query_vector = self.embeddings.embed_query(state["question"])
         except Exception as exc:
             if _is_timeout(exc):
                 raise ModelTimeoutError("Embedding request timed out") from exc
@@ -83,21 +99,8 @@ class RagService:
             f"{doc.metadata.get('period', '?')} | {doc.metadata.get('section', '?')}]\n{doc.page_content}"
             for doc in state["documents"]
         )
-        prompt = ChatPromptTemplate.from_messages(
-            [
-                (
-                    "system",
-                    (
-                        "Answer using only the supplied SEC filing excerpts. If they do not support an answer, "
-                        "say so. Distinguish facts from management claims, mention differing periods when relevant, "
-                        "and do not provide investment advice. Cite source IDs inline.\n\nContext:\n{context}"
-                    ),
-                ),
-                ("human", "{question}"),
-            ]
-        )
         try:
-            response = (prompt | self.chat_model).invoke(
+            response = (self.prompt | self.chat_model).invoke(
                 {"context": context, "question": state["question"]}
             )
         except Exception as exc:

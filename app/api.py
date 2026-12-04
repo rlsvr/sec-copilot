@@ -3,6 +3,7 @@ import time
 import uuid
 from collections.abc import Callable
 from functools import lru_cache
+from typing import Annotated
 
 import structlog
 from fastapi import Depends, FastAPI, Request
@@ -31,6 +32,7 @@ def get_rag_service() -> RagService:
     store = build_vector_store(settings, embeddings)
     return RagService(
         store,
+        embeddings,
         chat,
         settings.retrieval_top_k,
         settings.retrieval_score_threshold,
@@ -124,7 +126,7 @@ def health() -> dict[str, str]:
 @app.post("/api/v1/ask", response_model=AskResponse)
 def ask(
     payload: AskRequest,
-    service_provider: Callable[[], RagService] = Depends(get_rag_service_provider),  # noqa: B008
+    service_provider: Annotated[Callable[[], RagService], Depends(get_rag_service_provider)],
 ) -> AskResponse:
     started = time.perf_counter()
     service = service_provider()

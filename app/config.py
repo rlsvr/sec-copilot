@@ -1,6 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     documents_dir: Path = ROOT_DIR / "data" / "filings"
 
     @model_validator(mode="after")
-    def require_gemini_key(self) -> "Settings":
+    def require_gemini_key(self) -> Self:
         if self.llm_provider == "gemini" and not (
             self.gemini_api_key and self.gemini_api_key.get_secret_value().strip()
         ):
