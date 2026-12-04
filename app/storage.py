@@ -3,6 +3,7 @@ from langchain_postgres import PGVector
 from langchain_postgres.vectorstores import DistanceStrategy
 
 from app.config import Settings
+from app.errors import StorageError
 
 
 def collection_name(settings: Settings) -> str:
@@ -20,11 +21,14 @@ def build_vector_store(
     *,
     pre_delete_collection: bool = False,
 ) -> PGVector:
-    return PGVector(
-        embeddings=embeddings,
-        collection_name=collection_name(settings),
-        connection=settings.database_url,
-        use_jsonb=True,
-        distance_strategy=DistanceStrategy.COSINE,
-        pre_delete_collection=pre_delete_collection,
-    )
+    try:
+        return PGVector(
+            embeddings=embeddings,
+            collection_name=collection_name(settings),
+            connection=settings.database_url,
+            use_jsonb=True,
+            distance_strategy=DistanceStrategy.COSINE,
+            pre_delete_collection=pre_delete_collection,
+        )
+    except Exception as exc:
+        raise StorageError("Vector store initialization failed") from exc

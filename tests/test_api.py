@@ -1,7 +1,9 @@
+from unittest.mock import Mock
+
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from app.api import app, get_rag_service
+from app.api import app, get_rag_service_provider
 from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
 
 client = TestClient(app)
@@ -21,7 +23,7 @@ class FakeRag:
 
 
 def override_rag(fake):
-    app.dependency_overrides[get_rag_service] = lambda: fake
+    app.dependency_overrides[get_rag_service_provider] = lambda: lambda: fake
 
 
 def test_health():
@@ -42,6 +44,30 @@ def test_success_returns_sources_and_normalizes_ticker():
     assert response.status_code == 200
     assert response.json()["sources"][0]["document_id"] == "nvidia-2025-risk"
     assert fake.last_request == ("What are the supply risks?", "NVDA")
+
+
+def test_invalid_question_returns_422_before_storage_initialization():
+    provider = Mock(side_effect=StorageError("db down"))
+    app.dependency_overrides[get_rag_service_provider] = lambda: provider
+    try:
+        response = client.post("/api/v1/ask", json={"question": "   "})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    provider.assert_not_called()
+
+
+def test_storage_initialization_error_returns_503():
+    provider = Mock(side_effect=StorageError("db down"))
+    app.dependency_overrides[get_rag_service_provider] = lambda: provider
+    try:
+        response = client.post("/api/v1/ask", json={"question": "What changed?"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_error"
+    provider.assert_called_once_with()
 
 
 def test_invalid_empty_question():

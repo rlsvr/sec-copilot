@@ -1,4 +1,7 @@
 import uvicorn
 
+from app.config import get_settings
+
 if __name__ == "__main__":
-    uvicorn.run("app.api:app", host="0.0.0.0", port=8000)
+    settings = get_settings()
+    uvicorn.run("app.api:app", host=settings.app_host, port=settings.app_port)

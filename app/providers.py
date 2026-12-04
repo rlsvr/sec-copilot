@@ -1,9 +1,34 @@
+from typing import Any
+
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 
 from app.config import Settings
+
+
+class _TimeoutEmbeddingClient:
+    def __init__(self, client: Any, timeout: float):
+        self._client = client
+        self._timeout = timeout
+
+    def embed_content(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.embed_content(*args, **kwargs)
+
+    def batch_embed_contents(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.batch_embed_contents(*args, **kwargs)
+
+
+def _build_gemini_embeddings(settings: Settings, key: str) -> Embeddings:
+    embeddings = GoogleGenerativeAIEmbeddings(
+        model=settings.gemini_embedding_model,
+        google_api_key=key,
+    )
+    embeddings.client = _TimeoutEmbeddingClient(embeddings.client, settings.model_timeout_seconds)
+    return embeddings
 
 
 def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
@@ -19,11 +44,7 @@ def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
                 temperature=0,
                 max_retries=1,
             ),
-            GoogleGenerativeAIEmbeddings(
-                model=settings.gemini_embedding_model,
-                google_api_key=key,
-                request_options={"timeout": settings.model_timeout_seconds},
-            ),
+            _build_gemini_embeddings(settings, key),
         )
     return (
         ChatOllama(

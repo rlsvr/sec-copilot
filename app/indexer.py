@@ -9,7 +9,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import get_settings
 from app.providers import build_models
-from app.storage import build_vector_store
+from app.storage import build_vector_store, collection_name
 
 
 def parse_markdown(path: Path) -> Document:
@@ -28,6 +28,10 @@ def parse_markdown(path: Path) -> Document:
     return Document(page_content=body.strip(), metadata=metadata)
 
 
+def make_chunk_id(col_name: str, document_id: str, index: int, content: str) -> str:
+    return hashlib.sha256(f"{col_name}:{document_id}:{index}:{content}".encode()).hexdigest()
+
+
 def index_documents(reset: bool = False) -> dict[str, int]:
     settings = get_settings()
     _, embeddings = build_models(settings)
@@ -39,10 +43,14 @@ def index_documents(reset: bool = False) -> dict[str, int]:
     if not docs:
         raise ValueError(f"No Markdown filings found in {settings.documents_dir}")
     chunks = splitter.split_documents(docs)
+    collection = collection_name(settings)
     for index, chunk in enumerate(chunks):
-        chunk.metadata["chunk_id"] = hashlib.sha256(
-            f"{chunk.metadata['document_id']}:{index}:{chunk.page_content}".encode()
-        ).hexdigest()
+        chunk.metadata["chunk_id"] = make_chunk_id(
+            collection,
+            chunk.metadata["document_id"],
+            index,
+            chunk.page_content,
+        )
     store = build_vector_store(settings, embeddings, pre_delete_collection=reset)
     store.add_documents(chunks, ids=[chunk.metadata["chunk_id"] for chunk in chunks])
     return {"documents": len(docs), "chunks_indexed": len(chunks)}

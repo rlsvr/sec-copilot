@@ -1,6 +1,7 @@
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from functools import lru_cache
 
 import structlog
@@ -34,6 +35,10 @@ def get_rag_service() -> RagService:
         settings.retrieval_top_k,
         settings.retrieval_score_threshold,
     )
+
+
+def get_rag_service_provider() -> Callable[[], RagService]:
+    return get_rag_service
 
 
 app = FastAPI(title="SEC Filing Research API", version="0.1.0")
@@ -117,8 +122,12 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/v1/ask", response_model=AskResponse)
-def ask(payload: AskRequest, service: RagService = Depends(get_rag_service)) -> AskResponse:  # noqa: B008
+def ask(
+    payload: AskRequest,
+    service_provider: Callable[[], RagService] = Depends(get_rag_service_provider),  # noqa: B008
+) -> AskResponse:
     started = time.perf_counter()
+    service = service_provider()
     result = service.ask(payload.question, payload.ticker)
     docs = result.get("documents", [])
     logger.info(

@@ -28,7 +28,7 @@ ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
 ```
 
-For host-run Ollama, set `OLLAMA_BASE_URL=http://host.docker.internal:11434` in `.env`. The Compose API service maps `host.docker.internal` to the host gateway on Linux. Then start API and index:
+For host-run Ollama, set `OLLAMA_BASE_URL=http://host.docker.internal:11434` in `.env`. On Linux, Ollama usually listens only on `127.0.0.1:11434`; set `OLLAMA_HOST=0.0.0.0:11434` (or another Docker-reachable interface) and allow the Docker bridge through the host firewall. Compose maps `host.docker.internal` to the host gateway. Then start API and index:
 
 ```sh
 docker compose up --build -d api
@@ -78,7 +78,7 @@ Ollama model downloads require internet. `qwen2.5:3b` and `nomic-embed-text` run
 - **Request isolation:** Each `RagService.ask()` invocation creates a new LangGraph state from that request's question and ticker. `get_rag_service()` is cached per process and shares model clients and the PGVector/SQLAlchemy pool, not mutable per-request state.
 - **Blocking work:** The `/api/v1/ask` handler is a synchronous `def`; FastAPI runs it in its threadpool. Embedding HTTP, synchronous psycopg retrieval, and LLM HTTP are blocking. The indexer runs as a separate CLI process.
 - **Already implemented:** Provider timeouts, one Gemini retry, stateless API instances backed by shared PostgreSQL, and structured JSON logs with request ID and duration.
-- **Next steps:** Bound concurrent model calls and add rate limiting; consider async clients or a worker queue for larger ingestion; add exponential backoff and circuit breaking for transient provider errors; export latency, error, and saturation metrics.
+- **Next steps:** First measure retrieval and generation latency and error rates separately, then limit concurrency (rate limit or semaphore) at the measured bottleneck, and only then expand capacity with API replicas or a separate ingest queue; consider async clients for higher throughput; add exponential backoff and circuit breaking for transient provider errors; export latency, error, and saturation metrics.
 - **Likely bottleneck:** Model inference and embedding throughput dominate latency; the database becomes relevant as the indexed corpus and concurrent retrieval load grow. Multiple API replicas can share PostgreSQL, but ingestion coordination and collection updates need operational control.
 
 This prototype has no rate limiter, worker queue, metrics exporter, circuit breaker, or load test.
@@ -86,7 +86,7 @@ This prototype has no rate limiter, worker queue, metrics exporter, circuit brea
 ## Known limitations
 
 - Sample content is short illustrative material, not a substitute for complete filings.
-- Retrieval quality depends on chunking, embeddings, and query wording; no quality benchmark is included.
+- Retrieval quality depends on chunking, embeddings, and query wording; no quality benchmark is included. If the corpus or retrieval settings grow, a small `pydantic-evals` regression suite for retrieval recall and abstention is a possible next step.
 - The API returns retrieved excerpts as sources. It does not independently verify every generated claim.
 - No SEC downloader, frontend, authentication, user history, or document upload endpoint.
 - SQL/XBRL should be used for precise numeric comparisons; this RAG focuses on narrative sections.

@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "development"
+    app_host: str = "0.0.0.0"
+    app_port: int = Field(default=8000, ge=1, le=65535)
     database_url: str = "postgresql+psycopg://rag:rag@localhost:5432/sec_rag"
     llm_provider: Literal["gemini", "ollama"] = "ollama"
     gemini_api_key: SecretStr | None = None

@@ -1,12 +1,60 @@
+from unittest.mock import Mock
+
 from app.config import Settings
 from app.providers import build_models
 
 
-def test_gemini_embeddings_accept_timeout_option():
+def test_gemini_embeddings_pass_timeout_to_sdk(monkeypatch):
+    from app import providers
+
+    sdk_client = Mock()
+    sdk_client.embed_content.return_value.embedding.values = [0.1]
+    sdk_client.batch_embed_contents.return_value.embeddings = [Mock(values=[0.1]), Mock(values=[0.2])]
+
+    class FakeChat:
+        def __init__(self, **kwargs):
+            pass
+
+    class FakeEmbeddings:
+        def __init__(self, **kwargs):
+            from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+            self._embeddings = GoogleGenerativeAIEmbeddings.model_construct(
+                model="models/test",
+                task_type=None,
+                client=sdk_client,
+            )
+
+        @property
+        def client(self):
+            return self._embeddings.client
+
+        @client.setter
+        def client(self, value):
+            self._embeddings.client = value
+
+        @property
+        def async_client(self):
+            return self._embeddings.async_client
+
+        @async_client.setter
+        def async_client(self, value):
+            self._embeddings.async_client = value
+
+        def __getattr__(self, name):
+            return getattr(self._embeddings, name)
+
+    monkeypatch.setattr(providers, "ChatGoogleGenerativeAI", FakeChat)
+    monkeypatch.setattr(providers, "GoogleGenerativeAIEmbeddings", FakeEmbeddings)
     settings = Settings(
+        _env_file=None,
         llm_provider="gemini",
         gemini_api_key="test-key",
         model_timeout_seconds=12,
     )
     _, embeddings = build_models(settings)
-    assert embeddings.request_options == {"timeout": 12}
+
+    assert embeddings.embed_query("q") == [0.1]
+    assert embeddings.embed_documents(["d1", "d2"]) == [[0.1], [0.2]]
+    assert sdk_client.embed_content.call_args.kwargs["timeout"] == 12
+    assert sdk_client.batch_embed_contents.call_args.kwargs["timeout"] == 12
