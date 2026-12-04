@@ -9,7 +9,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import get_settings
 from app.providers import build_models
-from app.storage import build_vector_store, collection_name
+from app.storage import build_vector_store, collection_name, delete_stale_chunks
 
 
 def parse_markdown(path: Path) -> Document:
@@ -51,8 +51,19 @@ def index_documents(reset: bool = False) -> dict[str, int]:
             index,
             chunk.page_content,
         )
+    ids = [chunk.metadata["chunk_id"] for chunk in chunks]
+    texts = [chunk.page_content for chunk in chunks]
+    # Embed first: a failed embedding call must not leave an existing index deleted.
+    vectors = embeddings.embed_documents(texts)
     store = build_vector_store(settings, embeddings, pre_delete_collection=reset)
-    store.add_documents(chunks, ids=[chunk.metadata["chunk_id"] for chunk in chunks])
+    store.add_embeddings(
+        texts=texts,
+        embeddings=vectors,
+        metadatas=[chunk.metadata for chunk in chunks],
+        ids=ids,
+    )
+    if not reset:
+        delete_stale_chunks(settings, ids)
     return {"documents": len(docs), "chunks_indexed": len(chunks)}
 
 
