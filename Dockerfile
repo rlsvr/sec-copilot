@@ -8,8 +8,11 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
 COPY data ./data
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev \
+    && useradd --create-home --uid 10001 app
 
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8000
+USER app
 CMD ["python", "-m", "app"]
