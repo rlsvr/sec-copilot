@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     documents_dir: Path = ROOT_DIR / "data" / "filings"
 
     @model_validator(mode="after")
+    def validate_settings(self) -> Self:
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        return self
+
+    @model_validator(mode="after")
     def require_gemini_key(self) -> Self:
         if self.llm_provider == "gemini" and not (
             self.gemini_api_key and self.gemini_api_key.get_secret_value().strip()
