@@ -1,6 +1,7 @@
 import argparse
 import concurrent.futures
 import json
+import math
 import statistics
 import time
 import urllib.error
@@ -65,7 +66,8 @@ def main() -> None:
 
 def percentile(values: list[float], quantile: float) -> float:
     ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int((len(ordered) - 1) * quantile))]
+    # Nearest-rank: the smallest value at or above the quantile.
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(quantile * len(ordered)) - 1))]
 
 
 if __name__ == "__main__":

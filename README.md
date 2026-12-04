@@ -12,7 +12,7 @@ HTTP /ask -> LangGraph retrieval -> no-results or generate -> answer + exact sou
 
 FastAPI owns request validation and HTTP errors. `app/rag.py` defines the LangGraph retrieval/generation flow against LangChain core interfaces (`VectorStore`, `Embeddings`, and `BaseChatModel`), without importing vendor-specific Gemini, Ollama, or PGVector classes. `app/providers.py` builds provider clients; `app/storage.py` configures PGVector and cosine distance; `app/indexer.py` parses and chunks Markdown; `app/config.py` validates environment settings. Provider/model-specific collections prevent incompatible embedding spaces from mixing. The included sample excerpts are illustrative, summarized teaching data, not verbatim SEC filings.
 
-The indexer defaults to 1,000-character chunks with 150-character overlap: a compact baseline that keeps adjacent context, not a tuned optimum. Re-indexing unchanged files without `--reset` reuses deterministic chunk IDs; when a file changes, use `--reset` to remove its stale chunks. PostgreSQL/pgvector provides durable shared storage and metadata filters. Gemini is the hosted mode; Ollama is the free local mode, with lower speed/quality expected from a small local model. RAG trades some whole-document context for bounded prompt size and source traceability; full-context prompting can be stronger for a single filing, while retrieval is useful across a growing archive.
+The indexer defaults to 1,000-character chunks with 150-character overlap: a compact baseline that keeps adjacent context, not a tuned optimum. Re-running it upserts chunks by deterministic ID and prunes only the chunks of the filings it just processed, so a partial input directory leaves other filings untouched; `--reset` additionally removes chunks of filings that are no longer in the directory. PostgreSQL/pgvector provides durable shared storage and metadata filters. Gemini is the hosted mode; Ollama is the free local mode, with lower speed/quality expected from a small local model. RAG trades some whole-document context for bounded prompt size and source traceability; full-context prompting can be stronger for a single filing, while retrieval is useful across a growing archive.
 
 ## Run with Docker
 
@@ -35,7 +35,7 @@ docker compose up --build -d api
 docker compose exec api sec-rag-index
 ```
 
-Re-running `sec-rag-index` upserts the current chunks and deletes chunks in the active collection that no longer exist in `data/filings`, so edits, deletions, and chunk-size changes do not leave stale excerpts behind. Use `docker compose exec api sec-rag-index --reset` to drop and rebuild only the currently configured provider/model collection.
+Re-running `sec-rag-index` upserts the current chunks and removes stale chunks belonging to the files it just read, so edits and chunk-size changes do not leave stale excerpts behind. Filings missing from `data/filings` are left alone; use `docker compose exec api sec-rag-index --reset` to also delete chunks of removed filings (it does not drop the collection first, so a failed run leaves the previous index in place).
 
 To run Ollama in Compose instead, use `docker compose --profile local-model up -d ollama`, pull models with `docker compose exec ollama ollama pull qwen2.5:3b` and `docker compose exec ollama ollama pull nomic-embed-text`. Set `OLLAMA_BASE_URL=http://ollama:11434` in `.env`, then restart the API. The Compose environment uses `.env` values and falls back to the host Ollama URL when unset.
 
@@ -51,7 +51,7 @@ curl -X POST http://localhost:8000/api/v1/ask \
   -d '{"question":"What risks are described for an unknown company?","ticker":"UNKNOWN"}'
 ```
 
-`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails). Use it for liveness. `/ready` additionally probes the configured model backend and returns HTTP 503 with `model: "unreachable"` when it does not answer; use it for readiness and traffic routing. Database work is bounded by `DB_STATEMENT_TIMEOUT_MS` (default 15000) and the connection pool is sized for the default request thread count.
+`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails). Use it for liveness. `/ready` additionally verifies that the configured chat and embedding models exist on the backend (results are cached for 10 seconds) and returns HTTP 503 with `model: "unreachable"` when they do not; use it for readiness and traffic routing. Database work is bounded by `DB_STATEMENT_TIMEOUT_MS` (default 15000) and the connection pool is sized for the default request thread count.
 
 A successful response includes the answer and source metadata with the retrieved excerpt; no relevant matches return HTTP 200 with an empty `sources` list:
 

@@ -61,12 +61,11 @@ def test_model_collections_keep_the_same_filing(tmp_path, monkeypatch):
             )
             indexed_ids.append((settings, chunk_id))
             result = index_documents()
-            assert result == {"documents": 1, "chunks_indexed": 1}
+            assert result == {"documents": 1, "chunks_indexed": 1, "chunks_pruned": 0}
             assert chunk_id in [
                 make_chunk_id(collection, "collection-isolation-check", i, "Collection isolation integration check.")
                 for i in range(result["chunks_indexed"])
             ]
-            assert result == {"documents": 1, "chunks_indexed": 1}
             store = build_vector_store(settings, embeddings)
             found = store.similarity_search("Collection isolation integration check", k=1)
             assert found and found[0].metadata["document_id"] == "collection-isolation-check"

@@ -1,3 +1,5 @@
+import json
+import time
 import urllib.request
 from typing import Any
 
@@ -9,6 +11,8 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from app.config import Settings
 
 MODEL_PROBE_TIMEOUT_SECONDS = 2.0
+PROBE_CACHE_SECONDS = 10.0
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 class _TimeoutEmbeddingClient:
@@ -39,24 +43,60 @@ def _build_gemini_embeddings(settings: Settings, key: str) -> Embeddings:
     return embeddings
 
 
-def _http_ok(url: str, headers: dict[str, str] | None = None) -> bool:
+def _get_json(url: str, headers: dict[str, str] | None = None) -> Any | None:
     request = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(request, timeout=MODEL_PROBE_TIMEOUT_SECONDS) as response:
-            return 200 <= response.status < 300
+            if not 200 <= response.status < 300:
+                return None
+            return json.loads(response.read())
     except (OSError, ValueError):
+        return None
+
+
+def _ollama_models_available(settings: Settings) -> bool:
+    data = _get_json(f"{settings.ollama_base_url.rstrip('/')}/api/tags")
+    if not isinstance(data, dict):
         return False
+    names = {model.get("name", "") for model in data.get("models", []) if isinstance(model, dict)}
+    names |= {name[: -len(":latest")] for name in names if name.endswith(":latest")}
+    return {settings.ollama_chat_model, settings.ollama_embedding_model} <= names
+
+
+def _gemini_model_available(key: str, model: str) -> bool:
+    model_id = model.removeprefix("models/")
+    return _get_json(f"{GEMINI_API_BASE}/models/{model_id}", {"x-goog-api-key": key}) is not None
+
+
+def _probe_models(settings: Settings) -> bool:
+    if settings.llm_provider == "ollama":
+        return _ollama_models_available(settings)
+    key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
+    return _gemini_model_available(key, settings.gemini_chat_model) and _gemini_model_available(
+        key, settings.gemini_embedding_model
+    )
+
+
+_probe_cache: dict[tuple[str, ...], tuple[float, bool]] = {}
 
 
 def model_reachable(settings: Settings) -> bool:
-    """Cheap provider probe: does the configured backend answer at all right now?"""
-    if settings.llm_provider == "ollama":
-        return _http_ok(f"{settings.ollama_base_url.rstrip('/')}/api/tags")
-    key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
-    return _http_ok(
-        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-        {"x-goog-api-key": key},
+    """Ready if the configured chat and embedding models exist on the backend."""
+    key = (
+        settings.llm_provider,
+        settings.ollama_base_url,
+        settings.ollama_chat_model,
+        settings.ollama_embedding_model,
+        settings.gemini_chat_model,
+        settings.gemini_embedding_model,
     )
+    now = time.monotonic()
+    cached = _probe_cache.get(key)
+    if cached and now - cached[0] < PROBE_CACHE_SECONDS:
+        return cached[1]
+    reachable = _probe_models(settings)
+    _probe_cache[key] = (now, reachable)
+    return reachable
 
 
 def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:

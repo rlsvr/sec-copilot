@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,11 +43,14 @@ class _FakeEmbeddings:
 
 
 class _FakeStore:
-    def __init__(self):
+    def __init__(self, order: list[str] | None = None):
         self.ids = []
         self.texts = []
+        self.order = order
 
     def add_embeddings(self, texts, embeddings, metadatas, ids):
+        if self.order is not None:
+            self.order.append("upsert")
         self.ids = list(ids)
         self.texts = list(texts)
 
@@ -58,7 +63,7 @@ def test_indexing_same_documents_in_different_collections_keeps_distinct_ids(mon
     monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings()))
     stores = {}
 
-    def fake_build_vector_store(settings, embeddings, **kwargs):
+    def fake_build_vector_store(settings, embeddings):
         from app.storage import collection_name
 
         collection = collection_name(settings)
@@ -66,7 +71,8 @@ def test_indexing_same_documents_in_different_collections_keeps_distinct_ids(mon
         return stores[collection]
 
     monkeypatch.setattr(indexer, "build_vector_store", fake_build_vector_store)
-    monkeypatch.setattr(indexer, "delete_stale_chunks", lambda settings, ids: 0)
+    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
+    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
 
     index_documents()
     settings.ollama_embedding_model = "different-embedding-model"
@@ -77,49 +83,53 @@ def test_indexing_same_documents_in_different_collections_keeps_distinct_ids(mon
     assert len({next(iter(store.ids)) for store in stores.values()}) == 2
 
 
-def test_indexing_prunes_chunks_missing_from_the_new_index(monkeypatch, tmp_path: Path):
+def test_indexing_prunes_only_the_chunks_of_processed_documents(monkeypatch, tmp_path: Path):
     from app import indexer
 
     settings = _write_filing(tmp_path)
     store = _FakeStore()
-    pruned = []
+    per_document = []
+    global_prune = Mock()
     monkeypatch.setattr(indexer, "get_settings", lambda: settings)
     monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings()))
-    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings, **kwargs: store)
+    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings: store)
+    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
     monkeypatch.setattr(
         indexer,
-        "delete_stale_chunks",
-        lambda settings, ids: pruned.append(list(ids)) or 0,
+        "delete_stale_document_chunks",
+        lambda settings, document_id, ids: per_document.append((document_id, list(ids))) or 0,
     )
+    monkeypatch.setattr(indexer, "delete_stale_chunks", global_prune)
 
     index_documents()
 
-    assert pruned == [store.ids]
+    assert per_document == [("filing", store.ids)]
+    global_prune.assert_not_called()
 
 
-def test_reset_embeds_before_deleting_the_collection(monkeypatch, tmp_path: Path):
+def test_reset_upserts_before_pruning_without_dropping_the_collection(monkeypatch, tmp_path: Path):
     from app import indexer
 
     settings = _write_filing(tmp_path)
     order = []
-    kwargs_seen = {}
+    store = _FakeStore(order)
     pruned = []
     monkeypatch.setattr(indexer, "get_settings", lambda: settings)
     monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings(order)))
+    monkeypatch.setattr(
+        indexer, "build_vector_store", lambda settings, embeddings: order.append("store") or store
+    )
+    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
+    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
+    monkeypatch.setattr(
+        indexer, "delete_stale_chunks", lambda settings, ids: pruned.append(list(ids)) or 0
+    )
 
-    def fake_build_vector_store(settings, embeddings, **kwargs):
-        order.append("store")
-        kwargs_seen.update(kwargs)
-        return _FakeStore()
+    result = index_documents(prune=True)
 
-    monkeypatch.setattr(indexer, "build_vector_store", fake_build_vector_store)
-    monkeypatch.setattr(indexer, "delete_stale_chunks", lambda settings, ids: pruned.append(ids) or 0)
-
-    index_documents(reset=True)
-
-    assert order == ["embed", "store"]
-    assert kwargs_seen["pre_delete_collection"] is True
-    assert pruned == []
+    assert order == ["embed", "store", "upsert"]
+    assert pruned == [store.ids]
+    assert result["chunks_pruned"] == 0
 
 
 def test_indexing_embeds_in_bounded_batches(monkeypatch, tmp_path: Path):
@@ -147,8 +157,9 @@ def test_indexing_embeds_in_bounded_batches(monkeypatch, tmp_path: Path):
     store = _FakeStore()
     monkeypatch.setattr(indexer, "get_settings", lambda: settings)
     monkeypatch.setattr(indexer, "build_models", lambda _: (None, BatchEmbeddings()))
-    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings, **kwargs: store)
-    monkeypatch.setattr(indexer, "delete_stale_chunks", lambda settings, ids: 0)
+    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings: store)
+    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
+    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
 
     result = index_documents()
 
