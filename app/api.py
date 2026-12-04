@@ -15,7 +15,7 @@ from structlog.contextvars import bind_contextvars, clear_contextvars, merge_con
 from app.config import get_settings
 from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
 from app.models import AskRequest, AskResponse, Source
-from app.providers import build_models
+from app.providers import build_models, model_reachable
 from app.rag import RagService
 from app.storage import build_vector_store, collection_is_empty, collection_name
 
@@ -46,6 +46,10 @@ def get_rag_service_provider() -> Callable[[], RagService]:
 
 def get_index_status_provider() -> Callable[[], bool]:
     return lambda: collection_is_empty(get_settings())
+
+
+def get_model_status_provider() -> Callable[[], bool]:
+    return lambda: model_reachable(get_settings())
 
 
 @asynccontextmanager
@@ -145,6 +149,27 @@ def health(index_empty: Annotated[Callable[[], bool], Depends(get_index_status_p
     except StorageError:
         return JSONResponse(status_code=503, content={"status": "degraded", "index": "unavailable"})
     return {"status": "ok", "index": "empty" if empty else "ready"}
+
+
+@app.get("/ready")
+def ready(
+    index_empty: Annotated[Callable[[], bool], Depends(get_index_status_provider)],
+    model_ok: Annotated[Callable[[], bool], Depends(get_model_status_provider)],
+):
+    try:
+        empty = index_empty()
+    except StorageError:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "index": "unavailable", "model": "unknown"},
+        )
+    index = "empty" if empty else "ready"
+    if not model_ok():
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "index": index, "model": "unreachable"},
+        )
+    return {"status": "ok", "index": index, "model": "reachable"}
 
 
 @app.post("/api/v1/ask", response_model=AskResponse)

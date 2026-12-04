@@ -3,7 +3,12 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from app.api import app, get_index_status_provider, get_rag_service_provider
+from app.api import (
+    app,
+    get_index_status_provider,
+    get_model_status_provider,
+    get_rag_service_provider,
+)
 from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
 
 client = TestClient(app)
@@ -53,6 +58,42 @@ def test_health_reports_unavailable_index():
         app.dependency_overrides.clear()
     assert response.status_code == 503
     assert response.json() == {"status": "degraded", "index": "unavailable"}
+
+
+def test_ready_requires_a_reachable_model():
+    app.dependency_overrides[get_index_status_provider] = lambda: lambda: False
+    app.dependency_overrides[get_model_status_provider] = lambda: lambda: True
+    try:
+        assert client.get("/ready").json() == {"status": "ok", "index": "ready", "model": "reachable"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ready_reports_an_unreachable_model():
+    app.dependency_overrides[get_index_status_provider] = lambda: lambda: False
+    app.dependency_overrides[get_model_status_provider] = lambda: lambda: False
+    try:
+        response = client.get("/ready")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "index": "ready", "model": "unreachable"}
+
+
+def test_ready_skips_the_model_probe_when_the_index_check_fails():
+    def unavailable():
+        raise StorageError("db down")
+
+    model_probe = Mock(side_effect=AssertionError("model probe must not run"))
+    app.dependency_overrides[get_index_status_provider] = lambda: unavailable
+    app.dependency_overrides[get_model_status_provider] = lambda: model_probe
+    try:
+        response = client.get("/ready")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "index": "unavailable", "model": "unknown"}
+    model_probe.assert_not_called()
 
 
 def test_success_returns_sources_and_normalizes_ticker():

@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     retrieval_top_k: int = Field(default=4, ge=1, le=20)
     retrieval_score_threshold: float = Field(default=0.25, ge=0, le=1)
     model_timeout_seconds: float = Field(default=45, gt=0, le=300)
+    db_statement_timeout_ms: int = Field(default=15000, ge=1000, le=300000)
     documents_dir: Path = ROOT_DIR / "data" / "filings"
 
     @model_validator(mode="after")

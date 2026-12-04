@@ -51,7 +51,7 @@ curl -X POST http://localhost:8000/api/v1/ask \
   -d '{"question":"What risks are described for an unknown company?","ticker":"UNKNOWN"}'
 ```
 
-`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails).
+`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails). Use it for liveness. `/ready` additionally probes the configured model backend and returns HTTP 503 with `model: "unreachable"` when it does not answer; use it for readiness and traffic routing. Database work is bounded by `DB_STATEMENT_TIMEOUT_MS` (default 15000) and the connection pool is sized for the default request thread count.
 
 A successful response includes the answer and source metadata with the retrieved excerpt; no relevant matches return HTTP 200 with an empty `sources` list:
 

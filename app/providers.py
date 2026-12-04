@@ -1,3 +1,4 @@
+import urllib.request
 from typing import Any
 
 from langchain_core.embeddings import Embeddings
@@ -6,6 +7,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmb
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 
 from app.config import Settings
+
+MODEL_PROBE_TIMEOUT_SECONDS = 2.0
 
 
 class _TimeoutEmbeddingClient:
@@ -36,6 +39,26 @@ def _build_gemini_embeddings(settings: Settings, key: str) -> Embeddings:
     return embeddings
 
 
+def _http_ok(url: str, headers: dict[str, str] | None = None) -> bool:
+    request = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=MODEL_PROBE_TIMEOUT_SECONDS) as response:
+            return 200 <= response.status < 300
+    except (OSError, ValueError):
+        return False
+
+
+def model_reachable(settings: Settings) -> bool:
+    """Cheap provider probe: does the configured backend answer at all right now?"""
+    if settings.llm_provider == "ollama":
+        return _http_ok(f"{settings.ollama_base_url.rstrip('/')}/api/tags")
+    key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
+    return _http_ok(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        {"x-goog-api-key": key},
+    )
+
+
 def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
     if settings.llm_provider == "gemini":
         if not settings.gemini_api_key or not settings.gemini_api_key.get_secret_value().strip():
@@ -48,6 +71,7 @@ def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
                 timeout=settings.model_timeout_seconds,
                 temperature=0,
                 max_retries=1,
+                max_output_tokens=1024,
             ),
             _build_gemini_embeddings(settings, key),
         )
