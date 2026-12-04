@@ -122,6 +122,41 @@ def test_reset_embeds_before_deleting_the_collection(monkeypatch, tmp_path: Path
     assert pruned == []
 
 
+def test_indexing_embeds_in_bounded_batches(monkeypatch, tmp_path: Path):
+    from app import indexer
+
+    body = "Supplier concentration risk. " * 2000
+    (tmp_path / "filing.md").write_text(
+        "---\nticker: NVDA\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n" + body,
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        documents_dir=tmp_path,
+        llm_provider="ollama",
+        chunk_size=100,
+        chunk_overlap=0,
+    )
+    batch_sizes = []
+
+    class BatchEmbeddings:
+        def embed_documents(self, texts):
+            batch_sizes.append(len(texts))
+            return [[0.1] for _ in texts]
+
+    store = _FakeStore()
+    monkeypatch.setattr(indexer, "get_settings", lambda: settings)
+    monkeypatch.setattr(indexer, "build_models", lambda _: (None, BatchEmbeddings()))
+    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings, **kwargs: store)
+    monkeypatch.setattr(indexer, "delete_stale_chunks", lambda settings, ids: 0)
+
+    result = index_documents()
+
+    assert len(batch_sizes) > 1
+    assert max(batch_sizes) <= indexer.EMBED_BATCH_SIZE
+    assert sum(batch_sizes) == result["chunks_indexed"] == len(store.ids)
+
+
 def test_parse_markdown_accepts_utf8_bom(tmp_path: Path):
     filing = tmp_path / "filing.md"
     filing.write_bytes(

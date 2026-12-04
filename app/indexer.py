@@ -11,6 +11,8 @@ from app.config import get_settings
 from app.providers import build_models
 from app.storage import build_vector_store, collection_name, delete_stale_chunks
 
+EMBED_BATCH_SIZE = 64
+
 
 def parse_markdown(path: Path) -> Document:
     text = path.read_text(encoding="utf-8-sig")
@@ -54,7 +56,9 @@ def index_documents(reset: bool = False) -> dict[str, int]:
     ids = [chunk.metadata["chunk_id"] for chunk in chunks]
     texts = [chunk.page_content for chunk in chunks]
     # Embed first: a failed embedding call must not leave an existing index deleted.
-    vectors = embeddings.embed_documents(texts)
+    vectors = []
+    for start in range(0, len(texts), EMBED_BATCH_SIZE):
+        vectors.extend(embeddings.embed_documents(texts[start : start + EMBED_BATCH_SIZE]))
     store = build_vector_store(settings, embeddings, pre_delete_collection=reset)
     store.add_embeddings(
         texts=texts,
