@@ -24,6 +24,57 @@ def test_collection_names_separate_models_that_sanitize_alike():
     assert collection_name(first) != collection_name(second)
 
 
+def _fake_engine(rows):
+    class Result:
+        def __init__(self, value):
+            self.value = value
+
+        def scalar_one(self):
+            return self.value
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, statement, params=None):
+            self.queries.append(str(statement))
+            return Result(rows.pop(0))
+
+    connection = Connection()
+
+    class Engine:
+        def connect(self):
+            return connection
+
+    return Engine(), connection
+
+
+def test_collection_is_empty_treats_a_database_without_tables_as_empty(monkeypatch):
+    from app import storage
+
+    engine, connection = _fake_engine([False])
+    monkeypatch.setattr(storage, "_engine", lambda *args: engine)
+
+    assert storage.collection_is_empty(Settings(_env_file=None, llm_provider="ollama")) is True
+    assert len(connection.queries) == 1
+
+
+def test_collection_is_empty_checks_the_collection_once_tables_exist(monkeypatch):
+    from app import storage
+
+    engine, connection = _fake_engine([True, False])
+    monkeypatch.setattr(storage, "_engine", lambda *args: engine)
+
+    assert storage.collection_is_empty(Settings(_env_file=None, llm_provider="ollama")) is True
+    assert len(connection.queries) == 2
+
+
 def test_write_index_rejects_mismatched_input_lengths():
     settings = Settings(_env_file=None, llm_provider="ollama")
 

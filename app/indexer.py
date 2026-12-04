@@ -76,6 +76,9 @@ def index_documents(prune: bool = False, manifest: Path | None = None) -> dict[s
     )
     docs = [parse_markdown(path) for path in paths]
     chunks = splitter.split_documents(docs)
+    if not chunks:
+        # An empty body yields no chunks, and an empty write would fail in PostgreSQL.
+        raise ValueError("No chunks produced; check for empty filing bodies")
     collection = collection_name(settings)
     for index, chunk in enumerate(chunks):
         chunk.metadata["chunk_id"] = make_chunk_id(

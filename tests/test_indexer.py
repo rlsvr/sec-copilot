@@ -199,6 +199,20 @@ def test_parse_markdown_accepts_utf8_bom(tmp_path: Path):
     assert doc.metadata["ticker"] == "NVDA"
 
 
+def test_indexing_rejects_an_empty_filing_body(monkeypatch, tmp_path: Path):
+    from app import indexer
+
+    (tmp_path / "empty.md").write_text(
+        "---\nticker: NVDA\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=None, documents_dir=tmp_path, llm_provider="ollama")
+    _patch(monkeypatch, indexer, settings, write=lambda settings, **kwargs: 0)
+
+    with pytest.raises(ValueError, match="empty filing bodies"):
+        index_documents()
+
+
 def test_parse_markdown_rejects_empty_required_field(tmp_path: Path):
     filing = tmp_path / "empty.md"
     filing.write_text(

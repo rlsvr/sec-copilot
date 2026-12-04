@@ -50,6 +50,15 @@ def _engine(database_url: str, statement_timeout_ms: int) -> Engine:
 def collection_is_empty(settings: Settings) -> bool:
     try:
         with _engine(settings.database_url, settings.db_statement_timeout_ms).connect() as conn:
+            # A fresh database has no langchain tables yet; that means no index.
+            tables = conn.execute(
+                text(
+                    "SELECT to_regclass('langchain_pg_embedding') IS NOT NULL "
+                    "AND to_regclass('langchain_pg_collection') IS NOT NULL"
+                )
+            ).scalar_one()
+            if not tables:
+                return True
             exists = conn.execute(
                 text(
                     "SELECT EXISTS ("

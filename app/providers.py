@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import json
 import time
 import urllib.request
@@ -58,7 +59,8 @@ def _get_json(
             if not 200 <= response.status < 300:
                 return None
             return json.loads(response.read())
-    except (OSError, ValueError):
+    # urllib can raise http.client exceptions (IncompleteRead, BadStatusLine) that are not OSError.
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
@@ -85,12 +87,16 @@ def _gemini_model_supports(key: str, model: str, method: str) -> bool:
     return method in methods if isinstance(methods, list) else True
 
 
+def _gemini_key(settings: Settings) -> str:
+    return settings.gemini_api_key.get_secret_value().strip() if settings.gemini_api_key else ""
+
+
 def _probe_models(settings: Settings) -> bool:
     if settings.llm_provider == "ollama":
         return _ollama_model_supports(
             settings, settings.ollama_chat_model, "completion"
         ) and _ollama_model_supports(settings, settings.ollama_embedding_model, "embedding")
-    key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
+    key = _gemini_key(settings)
     return _gemini_model_supports(
         key, settings.gemini_chat_model, "generateContent"
     ) and _gemini_model_supports(key, settings.gemini_embedding_model, "embedContent")
@@ -109,9 +115,7 @@ def model_reachable(settings: Settings) -> bool:
         settings.gemini_chat_model,
         settings.gemini_embedding_model,
         # Credential changes must not reuse an earlier probe result.
-        hashlib.sha256(
-            (settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else "").encode()
-        ).hexdigest()[:12],
+        hashlib.sha256(_gemini_key(settings).encode()).hexdigest()[:12],
     )
     now = time.monotonic()
     cached = _probe_cache.get(key)
@@ -124,9 +128,9 @@ def model_reachable(settings: Settings) -> bool:
 
 def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
     if settings.llm_provider == "gemini":
-        if not settings.gemini_api_key or not settings.gemini_api_key.get_secret_value().strip():
+        key = _gemini_key(settings)
+        if not key:
             raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
-        key = settings.gemini_api_key.get_secret_value().strip()
         return (
             ChatGoogleGenerativeAI(
                 model=settings.gemini_chat_model,

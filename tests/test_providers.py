@@ -198,3 +198,40 @@ def test_model_probe_treats_transport_errors_as_unreachable(monkeypatch):
     monkeypatch.setattr(providers.urllib.request, "urlopen", offline)
 
     assert providers._get_json("http://127.0.0.1:1/api/tags") is None
+
+
+def test_model_probe_treats_truncated_http_responses_as_unreachable(monkeypatch):
+    from app import providers
+
+    def truncated(*args, **kwargs):
+        raise providers.http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(providers.urllib.request, "urlopen", truncated)
+
+    assert providers._get_json("http://127.0.0.1:1/api/tags") is None
+
+
+def test_model_probe_strips_the_gemini_key(monkeypatch):
+    from app import providers
+
+    providers._probe_cache.clear()
+    sent = []
+
+    def fake_get_json(url, headers=None, payload=None):
+        sent.append(headers)
+        return {"supportedGenerationMethods": ["generateContent", "embedContent"]}
+
+    monkeypatch.setattr(providers, "_get_json", fake_get_json)
+
+    assert providers.model_reachable(
+        Settings(_env_file=None, llm_provider="gemini", gemini_api_key=" secret ")
+    )
+    # A padded copy of the same credential must reuse the cached probe result.
+    assert providers.model_reachable(
+        Settings(_env_file=None, llm_provider="gemini", gemini_api_key="secret")
+    )
+
+    assert sent == [
+        {"x-goog-api-key": "secret"},
+        {"x-goog-api-key": "secret"},
+    ]
