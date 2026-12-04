@@ -1,0 +1,94 @@
+from fastapi.testclient import TestClient
+from langchain_core.documents import Document
+
+from app.api import app, get_rag_service
+from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
+
+client = TestClient(app)
+
+
+class FakeRag:
+    def __init__(self, *, docs=None, error=None):
+        self.docs = docs or []
+        self.error = error
+        self.last_request = None
+
+    def ask(self, question, ticker=None):
+        self.last_request = (question, ticker)
+        if self.error:
+            raise self.error
+        return {"answer": "The filing describes supplier concentration.", "documents": self.docs}
+
+
+def override_rag(fake):
+    app.dependency_overrides[get_rag_service] = lambda: fake
+
+
+def test_health():
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_success_returns_sources_and_normalizes_ticker():
+    doc = Document(
+        page_content="A material excerpt.",
+        metadata={"document_id": "nvidia-2025-risk", "ticker": "NVDA", "filing_type": "10-K", "period": "FY2025", "section": "Risk Factors"},
+    )
+    fake = FakeRag(docs=[doc])
+    override_rag(fake)
+    try:
+        response = client.post("/api/v1/ask", json={"question": "What are the supply risks?", "ticker": " nvda "})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["document_id"] == "nvidia-2025-risk"
+    assert fake.last_request == ("What are the supply risks?", "NVDA")
+
+
+def test_invalid_empty_question():
+    override_rag(FakeRag())
+    try:
+        response = client.post("/api/v1/ask", json={"question": "   "})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 422
+    assert response.json()["error"]["details"][0]["field"] == "question"
+
+
+def test_no_retrieval_results():
+    override_rag(FakeRag())
+    try:
+        response = client.post("/api/v1/ask", json={"question": "Unrelated question"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["sources"] == []
+
+
+def test_model_timeout_returns_504():
+    override_rag(FakeRag(error=ModelTimeoutError("late")))
+    try:
+        response = client.post("/api/v1/ask", json={"question": "Question"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "model_timeout"
+
+
+def test_model_error_returns_502():
+    override_rag(FakeRag(error=ModelInvocationError("offline")))
+    try:
+        response = client.post("/api/v1/ask", json={"question": "Question"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "model_error"
+
+
+def test_storage_error_is_service_unavailable():
+    override_rag(FakeRag(error=StorageError("db down")))
+    try:
+        response = client.post("/api/v1/ask", json={"question": "Question"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_error"

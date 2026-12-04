@@ -1,0 +1,117 @@
+from typing import Any, TypedDict
+
+from langchain_core.documents import Document
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.vectorstores import VectorStore
+from langgraph.graph import END, START, StateGraph
+
+from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
+
+TIMEOUT_CLASS_NAMES = {"TimeoutError", "TimeoutException", "DeadlineExceeded"}
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if any(base.__name__ in TIMEOUT_CLASS_NAMES for base in type(current).__mro__):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+class RagState(TypedDict, total=False):
+    question: str
+    ticker: str | None
+    documents: list[Document]
+    answer: str
+
+
+class RagService:
+    def __init__(
+        self,
+        vector_store: VectorStore,
+        chat_model: BaseChatModel,
+        top_k: int,
+        score_threshold: float,
+    ):
+        self.vector_store = vector_store
+        self.chat_model = chat_model
+        self.top_k = top_k
+        self.score_threshold = score_threshold
+        graph = StateGraph(RagState)
+        graph.add_node("retrieve", self._retrieve)
+        graph.add_node("generate", self._generate)
+        graph.add_node("no_results", self._no_results)
+        graph.add_edge(START, "retrieve")
+        graph.add_conditional_edges("retrieve", self._route, {"generate": "generate", "no_results": "no_results"})
+        graph.add_edge("generate", END)
+        graph.add_edge("no_results", END)
+        self.graph = graph.compile()
+
+    def _retrieve(self, state: RagState) -> dict[str, Any]:
+        filters = {"ticker": state["ticker"].upper()} if state.get("ticker") else None
+        try:
+            query_vector = self.vector_store.embeddings.embed_query(state["question"])
+        except Exception as exc:
+            if _is_timeout(exc):
+                raise ModelTimeoutError("Embedding request timed out") from exc
+            raise ModelInvocationError("Embedding request failed") from exc
+        try:
+            scored = self.vector_store.similarity_search_with_score_by_vector(
+                query_vector, k=self.top_k, filter=filters
+            )
+        except Exception as exc:
+            raise StorageError("Document retrieval failed") from exc
+        docs = [doc for doc, distance in scored if 1 - distance >= self.score_threshold]
+        return {"documents": docs}
+
+    @staticmethod
+    def _route(state: RagState) -> str:
+        return "generate" if state.get("documents") else "no_results"
+
+    @staticmethod
+    def _no_results(_: RagState) -> dict[str, str]:
+        return {"answer": "No relevant information was found in the available filings."}
+
+    def _generate(self, state: RagState) -> dict[str, str]:
+        context = "\n\n".join(
+            f"[Source: {doc.metadata.get('document_id', 'unknown')} | "
+            f"{doc.metadata.get('ticker', '?')} | {doc.metadata.get('filing_type', '?')} | "
+            f"{doc.metadata.get('period', '?')} | {doc.metadata.get('section', '?')}]\n{doc.page_content}"
+            for doc in state["documents"]
+        )
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                (
+                    "system",
+                    (
+                        "Answer using only the supplied SEC filing excerpts. If they do not support an answer, "
+                        "say so. Distinguish facts from management claims, mention differing periods when relevant, "
+                        "and do not provide investment advice. Cite source IDs inline.\n\nContext:\n{context}"
+                    ),
+                ),
+                ("human", "{question}"),
+            ]
+        )
+        try:
+            response = (prompt | self.chat_model).invoke(
+                {"context": context, "question": state["question"]}
+            )
+        except Exception as exc:
+            if _is_timeout(exc):
+                raise ModelTimeoutError("Model request timed out") from exc
+            raise ModelInvocationError("Model request failed") from exc
+        content = response.content
+        if isinstance(content, list):
+            content = "".join(
+                block if isinstance(block, str) else block.get("text", "")
+                for block in content
+                if isinstance(block, (str, dict))
+            )
+        return {"answer": str(content)}
+
+    def ask(self, question: str, ticker: str | None = None) -> dict[str, Any]:
+        return self.graph.invoke({"question": question, "ticker": ticker})
