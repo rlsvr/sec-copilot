@@ -1,97 +1,146 @@
 # SEC Filing Research API
 
-A small document Q&A backend for qualitative sections of SEC 10-K/10-Q filings. It helps analysts and researchers find source-backed context in long company filings. It is a prototype, not investment advice; numeric financial analysis belongs in structured XBRL/SQL workflows.
+A small document-Q&A backend for analysts and researchers who need quick, source-backed context from SEC filing narratives. Ask about a company’s risks or business description; the API retrieves matching filing excerpts and uses Gemini or Ollama to draft an answer with source metadata.
 
-## Architecture
+This is a research prototype. The included Markdown files are illustrative summaries, not complete or verbatim SEC filings. Do not rely on answers as investment advice or as verified financial analysis.
 
-```text
-Markdown filings -> CLI chunker -> embeddings -> PostgreSQL + pgvector
-                                              |
-HTTP /ask -> LangGraph retrieval -> no-results or generate -> answer + exact source excerpts
-```
+## Requirements
 
-FastAPI owns request validation and HTTP errors. `app/rag.py` defines the LangGraph retrieval/generation flow against LangChain core interfaces (`VectorStore`, `Embeddings`, and `BaseChatModel`), without importing vendor-specific Gemini, Ollama, or PGVector classes. `app/providers.py` builds provider clients; `app/storage.py` configures PGVector and cosine distance; `app/indexer.py` parses and chunks Markdown; `app/config.py` validates environment settings. Provider/model-specific collections prevent incompatible embedding spaces from mixing. The included sample excerpts are illustrative, summarized teaching data, not verbatim SEC filings.
+- Docker Compose
+- An LLM provider: Ollama running on the host, Ollama in Compose, or a Gemini API key
+- For development without Docker: Python 3.12+ and `uv`
 
-The indexer defaults to 1,000-character chunks with 150-character overlap: a compact baseline that keeps adjacent context, not a tuned optimum. Re-running it upserts chunks by deterministic ID and prunes only the chunks of the filings it just processed, so a partial input directory leaves other filings untouched; `--reset` additionally removes chunks of filings that are no longer in the directory, after checking the corpus against a manifest. Collection names include a short hash of the original embedding model identifier, so models whose sanitized names collide cannot share a vector space. PostgreSQL/pgvector provides durable shared storage and metadata filters. Gemini is the hosted mode; Ollama is the free local mode, with lower speed/quality expected from a small local model. RAG trades some whole-document context for bounded prompt size and source traceability; full-context prompting can be stronger for a single filing, while retrieval is useful across a growing archive.
+## Start locally
 
-## Run with Docker
+1. Create your local configuration:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+2. Choose a provider in `.env`.
+
+   **Host Ollama:** keep `LLM_PROVIDER=ollama`, set `OLLAMA_BASE_URL=http://host.docker.internal:11434`, and install/pull the configured models on the host:
+
+   ```sh
+   ollama pull qwen2.5:3b
+   ollama pull nomic-embed-text
+   ```
+
+   On Linux, Ollama must listen on an interface Docker can reach. Restrict access with your host firewall. This local mode requires no paid API key. Model downloads require internet; runtime model calls remain local.
+
+   **Ollama in Compose:** start the model service, pull the configured models, and point the API at it:
+
+   ```sh
+   docker compose --profile local-model up -d ollama
+   docker compose exec ollama ollama pull qwen2.5:3b
+   docker compose exec ollama ollama pull nomic-embed-text
+   ```
+
+   Set `OLLAMA_BASE_URL=http://ollama:11434` in `.env` before starting the API. The Compose Ollama service uses a persistent volume for downloaded models.
+
+   **Gemini:** set `LLM_PROVIDER=gemini` and provide `GEMINI_API_KEY`. Defaults are `gemini-3.5-flash` for chat and `models/gemini-embedding-001` for embeddings.
+
+3. Build and start the API and database:
+
+   ```sh
+   docker compose up --build -d api
+   ```
+
+   The API is published on `127.0.0.1:8000`. PostgreSQL stays on Compose's private network.
+
+   To run locally without the API container, start PostgreSQL with Compose and set `DATABASE_URL` to a host-reachable PostgreSQL address. Run `uv sync`, then `uv run uvicorn app.api:app --reload`; in this case `OLLAMA_BASE_URL` must be reachable from the host process.
+
+4. Index the sample filings:
+
+   ```sh
+   docker compose exec api sec-rag-index
+   ```
+
+## Indexing behavior
+
+Indexing computes embeddings first, then upserts and prunes in one database transaction. A failed write rolls back. The default run removes stale chunks only for files it processed, so files missing from a partial input directory are preserved.
+
+To remove filings that are no longer in the input directory, explicitly run:
 
 ```sh
-cp .env.example .env
-docker compose up --build -d db
+docker compose exec api sec-rag-index --reset
 ```
 
-Install and start Ollama on the host, then pull the local models:
+`--reset` requires `data/filings/MANIFEST` to list exactly the Markdown files present. Update the manifest when adding or removing files. To use another manifest, pass `--manifest PATH` to the indexer. A mismatch refuses the reset before changing the index.
 
-```sh
-ollama pull qwen2.5:3b
-ollama pull nomic-embed-text
+Each provider and embedding model has its own collection. Re-index after changing `LLM_PROVIDER` or the embedding model; otherwise the new collection has no sources. Collection names include a model hash, so re-index once after upgrading from an older version that used unhashed names. Old collections are not automatically deleted.
+
+## Architecture and choices
+
+```mermaid
+flowchart LR
+    F[Markdown filings] --> I[sec-rag-index]
+    I --> C[Parse and chunk]
+    C --> E[Embedding provider]
+    E --> DB[(PostgreSQL + pgvector)]
+    Q[POST /api/v1/ask] --> V[Validate question and ticker]
+    V --> R[LangGraph retrieve node]
+    R --> DB
+    R -->|matches| G[Generate answer]
+    R -->|no matches| N[No-results answer]
+    G --> A[Answer + source excerpts]
+    N --> A
+    M[Gemini or Ollama] --> E
+    M --> G
 ```
 
-For host-run Ollama, set `OLLAMA_BASE_URL=http://host.docker.internal:11434` in `.env`. On Linux, Ollama usually listens only on `127.0.0.1:11434`; set `OLLAMA_HOST=0.0.0.0:11434` (or another Docker-reachable interface) and allow the Docker bridge through the host firewall. Compose maps `host.docker.internal` to the host gateway. Then start API and index:
+The API and input models are in `app/api.py` and `app/models.py`. `app/rag.py` owns the LangGraph question flow. `app/providers.py` builds chat and embedding clients; `app/storage.py` owns PostgreSQL/pgvector setup and index writes; `app/indexer.py` parses and chunks the Markdown files. Provider selection is configuration-driven, so the RAG flow does not depend on a vendor SDK.
+
+The prototype uses 1,000-character chunks with 150-character overlap as a simple baseline. Overlap keeps a little neighboring context when a passage crosses a chunk boundary. Embeddings support semantic retrieval; PostgreSQL/pgvector keeps the index durable and shared across API processes. The indexer embeds before writing, then upserts and prunes in one database transaction so a failed write rolls back. The default prune is scoped to the files processed; global cleanup requires an explicit reset and matching corpus manifest.
+
+## Ask a question
 
 ```sh
-docker compose up --build -d api
-docker compose exec api sec-rag-index
-```
-
-Re-running `sec-rag-index` upserts the current chunks and removes stale chunks belonging to the files it just read, so edits and chunk-size changes do not leave stale excerpts behind. Filings missing from `data/filings` are left alone. The upsert and all pruning run in one transaction: readers see either the old index or the new one, and a failed run changes nothing. `docker compose exec api sec-rag-index --reset` also deletes chunks of removed filings, but only after `data/filings/MANIFEST` lists exactly the Markdown files present, which guards against pruning a partial corpus. Update the manifest when you add or remove a filing, or pass `--manifest PATH`.
-
-To run Ollama in Compose instead, use `docker compose --profile local-model up -d ollama`, pull models with `docker compose exec ollama ollama pull qwen2.5:3b` and `docker compose exec ollama ollama pull nomic-embed-text`. Set `OLLAMA_BASE_URL=http://ollama:11434` in `.env`, then restart the API. The Compose environment uses `.env` values and falls back to the host Ollama URL when unset.
-
-Check health and ask a question:
-
-```sh
-curl http://localhost:8000/health
-curl -X POST http://localhost:8000/api/v1/ask \
+curl -sS http://127.0.0.1:8000/api/v1/ask \
   -H 'Content-Type: application/json' \
   -d '{"question":"What supply-chain risks does NVIDIA describe?","ticker":"NVDA"}'
-curl -X POST http://localhost:8000/api/v1/ask \
-  -H 'Content-Type: application/json' \
-  -d '{"question":"What risks are described for an unknown company?","ticker":"UNKNOWN"}'
 ```
 
-`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails). Use it for liveness. `/ready` additionally verifies that the configured models exist and advertise the required capability (chat completion for the chat model, embedding for the embedding model), caching the result for 10 seconds per model configuration and credential; it returns HTTP 503 with `model: "unreachable"` when the check fails. Use it for readiness and traffic routing. Database work is bounded by `DB_STATEMENT_TIMEOUT_MS` (default 15000) and the connection pool is sized for the default request thread count.
+`question` is required. `ticker` is optional and is normalized to uppercase. A successful response contains an `answer` and a `sources` list with document metadata and excerpts. If no excerpts pass the retrieval threshold, the API returns HTTP 200 with an empty `sources` list.
 
-A successful response includes the answer and source metadata with the retrieved excerpt; no relevant matches return HTTP 200 with an empty `sources` list:
-
-```json
-{"answer":"NVIDIA describes supply-chain risks... [Source: nvidia-2025-risk-factors]","sources":[{"document_id":"nvidia-2025-risk-factors","ticker":"NVDA","filing_type":"10-K","period":"FY2025","section":"Risk Factors","excerpt":"The company relies on a limited number of suppliers..."}]}
-```
-
-Errors use one JSON envelope, for example an invalid request returns HTTP 422:
+Invalid requests return HTTP 422. Model timeouts return 504, other model failures return 502, and storage failures return 503. Errors use this shape:
 
 ```json
 {"error":{"code":"invalid_request","message":"Invalid or incomplete request.","details":[{"field":"question","type":"missing"}]}}
 ```
 
-Interactive API docs: <http://localhost:8000/docs>.
+## Health checks
 
-### Local load test
+- `GET /health`: API and active collection check. Use for liveness.
+- `GET /ready`: database/index check plus provider model capability check. Results are cached for 10 seconds. Use for readiness.
 
-With the API and its configured database/model running, send a bounded concurrent test (default: 100 requests, 20 workers):
+## Configuration
 
-```sh
-python3 scripts/load_test.py --requests 100 --concurrency 20
-```
+Copy `.env.example` to `.env`. Common settings:
 
-Increase `--requests` and `--concurrency` gradually. This uses real model and database calls, so it can consume provider quota and load your machine; run only against your own local or authorized deployment. Reports throughput, mean/p95/max latency, status counts, and transport/5xx failures.
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | `ollama` or `gemini` |
+| `GEMINI_API_KEY` | empty | Required for Gemini |
+| `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | Ollama endpoint reachable from the API container |
+| `OLLAMA_CHAT_MODEL` | `qwen2.5:3b` | Ollama chat model |
+| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Ollama embedding model |
+| `GEMINI_CHAT_MODEL` | `gemini-3.5-flash` | Gemini chat model |
+| `GEMINI_EMBEDDING_MODEL` | `models/gemini-embedding-001` | Gemini embedding model |
+| `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1000` / `150` | Filing chunking settings |
+| `RETRIEVAL_TOP_K` | `4` | Maximum retrieved excerpts |
+| `RETRIEVAL_SCORE_THRESHOLD` | `0.25` | Minimum cosine similarity used by retrieval |
+| `MODEL_TIMEOUT_SECONDS` | `45` | Provider request timeout |
+| `DB_STATEMENT_TIMEOUT_MS` | `15000` | PostgreSQL statement timeout |
 
-### Retrieval evaluation
+The API has no authentication or rate limiting. Compose binds it to loopback for local use. Put an authenticated, rate-limited gateway in front of it before allowing access from other machines.
 
-`RETRIEVAL_SCORE_THRESHOLD` defaults to `0.25`, which is a starting point rather than a calibrated cutoff. Measure it against labeled questions before changing retrieval settings:
+### Local model footprint
 
-```sh
-python3 scripts/eval_retrieval.py --questions labels.jsonl
-```
+The example Ollama tags are `qwen2.5:3b` and `nomic-embed-text`. Their exact download sizes depend on the tag and quantization; check `ollama show` or the Ollama library before downloading. The chat model needs a few GB of memory in typical quantizations, and the embedding model adds memory while indexing or serving queries. CPU-only inference works but can be slow; more memory and a supported GPU improve throughput. These are practical estimates, not minimum hardware guarantees.
 
-The JSONL format is one object per line: `{"question": "...", "expected_document_id": "...", "ticker": "NVDA"}` (`ticker` optional). The script reports recall@k and the expected document's similarity score so you can compare it with the configured threshold.
-
-## Gemini mode
-
-Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. Defaults are `gemini-3.5-flash` for chat and `models/gemini-embedding-001` for embeddings: the Flash model is selected for responsive, cost-conscious answers, while the embedding model provides a dedicated text-vector representation for retrieval. Older models such as `gemini-2.5-flash` may be unavailable to new API keys, so keep `GEMINI_CHAT_MODEL` on a model your key can access. API access and quotas may require an account or billing configuration. Ollama is the no-paid-key local option. Each provider/model uses its own vector collection, so rerun `sec-rag-index` after switching providers or embedding models: without that step the new collection is empty and `/ask` returns HTTP 200 with an empty `sources` list instead of an error. Collection names include a short hash of the model identifier; after upgrading from a version that did not include it, rerun `sec-rag-index` once.
-
-## Development and tests
+## Development
 
 Requires Python 3.12+ and `uv`.
 
@@ -102,28 +151,51 @@ uv run ruff check .
 uv run uvicorn app.api:app --reload
 ```
 
-The database is reachable by the API over Compose's private network as `db:5432`; its port is not published to the host. For host-run development, publish a loopback-only port explicitly (for example `127.0.0.1:55432:5432`) and set `DATABASE_URL` to that local port, alongside setting `OLLAMA_BASE_URL` to a host-reachable endpoint.
+To run database-backed tests, start PostgreSQL and the configured model, index the files, then run:
 
-`uv run pytest` uses fakes and covers request validation (`422`), successful retrieval and no-match responses (`200`, with empty `sources` for no match), provider errors (`502`), timeouts (`504`), and storage errors (`503`), without external service calls. These responses use the `{"error":{"code":"...","message":"..."}}` envelope for errors. Request logs include a request ID, status, duration, ticker, retrieved count, and configured provider. For an end-to-end test, start PostgreSQL and the configured model, index the sample data, then run `RUN_INTEGRATION_TESTS=1 uv run pytest -m integration`.
+```sh
+RUN_INTEGRATION_TESTS=1 uv run pytest -m integration
+```
 
-## Local model requirements and limits
+Integration tests call real services and may use provider quota.
 
-Ollama model downloads require internet. `qwen2.5:3b` and `nomic-embed-text` run locally; memory and speed vary by quantization and hardware. A few GB of RAM may work for the small chat model, but CPU-only generation may be slow. No benchmark or minimum hardware guarantee is claimed. Larger models generally need more memory and may benefit from a GPU.
+The default test suite uses fakes and does not require Gemini, Ollama, or PostgreSQL. Docker Compose includes PostgreSQL and can run Ollama with the `local-model` profile. `.env.example` contains configuration defaults but no credentials.
+
+## Retrieval evaluation and load testing
+
+The score threshold is a starting point, not a calibrated relevance probability. Evaluate retrieval against labeled questions before changing it. The JSONL input needs one object per line:
+
+```json
+{"question":"What risks does NVIDIA describe?","expected_document_id":"nvidia-2025-risk-factors","ticker":"NVDA"}
+```
+
+Run the evaluation against the configured database and embedding model:
+
+```sh
+python3 scripts/eval_retrieval.py --questions labels.jsonl
+```
+
+It reports recall@k and the expected document's similarity score. The repository does not include a labeled evaluation set.
+
+For a bounded local API load test:
+
+```sh
+python3 scripts/load_test.py --requests 20 --concurrency 5
+```
+
+This sends real model and database requests. Increase load gradually and only test systems you own or are authorized to use.
 
 ## Concurrency and scaling
 
-- **Request isolation:** Each `RagService.ask()` invocation creates a new LangGraph state from that request's question and ticker. `get_rag_service()` is cached per process and shares model clients and the PGVector/SQLAlchemy pool, not mutable per-request state.
-- **Blocking work:** The `/api/v1/ask` handler is a synchronous `def`; FastAPI runs it in its threadpool. Embedding HTTP, synchronous psycopg retrieval, and LLM HTTP are blocking. The indexer runs as a separate CLI process.
-- **Already implemented:** Provider timeouts, one Gemini retry, stateless API instances backed by shared PostgreSQL, and structured JSON logs with request ID and duration.
-- **Next steps:** First measure retrieval and generation latency and error rates separately, then limit concurrency (rate limit or semaphore) at the measured bottleneck, and only then expand capacity with API replicas or a separate ingest queue; consider async clients for higher throughput; add exponential backoff and circuit breaking for transient provider errors; export latency, error, and saturation metrics.
-- **Likely bottleneck:** Model inference and embedding throughput dominate latency; the database becomes relevant as the indexed corpus and concurrent retrieval load grow. Multiple API replicas can share PostgreSQL, but ingestion coordination and collection updates need operational control.
+Each API request creates a fresh LangGraph state; the cached service shares reusable model clients and a SQLAlchemy connection pool, not question or user state. The ask endpoint is a synchronous FastAPI handler, so blocking database, embedding, and chat calls run in FastAPI's worker thread pool. Provider calls have timeouts, the database has connection and statement timeouts, and the indexer serializes its writes with a transaction-scoped PostgreSQL advisory lock.
 
-This prototype has no rate limiter, worker queue, metrics exporter, or circuit breaker.
+The likely bottleneck is model inference and provider quotas, followed by database connections as request concurrency or corpus size grows. The included load-test script can measure end-to-end throughput and latency. For a larger deployment, first record latency and error rates separately for retrieval, embeddings, and generation, plus pool saturation and provider throttling. Then limit concurrent model calls and add rate limits/backoff; only after measuring should you consider async provider clients, a background ingest worker, or more API replicas. API replicas can share PostgreSQL, but model quotas and capacity are still shared. There is no distributed per-user state or authentication in this prototype.
 
 ## Known limitations
 
-- Sample content is short illustrative material, not a substitute for complete filings.
-- Retrieval quality depends on chunking, embeddings, and query wording; no quality benchmark is included. If the corpus or retrieval settings grow, a small `pydantic-evals` regression suite for retrieval recall and abstention is a possible next step.
-- The API returns retrieved excerpts as sources. It does not independently verify every generated claim, and retrieved filing text is treated as untrusted but prompt injection is not fully preventable.
-- No SEC downloader, frontend, authentication, user history, or document upload endpoint.
-- SQL/XBRL should be used for precise numeric comparisons; this RAG focuses on narrative sections.
+- Sample filings are short illustrative summaries, not full SEC filings.
+- Generated claims are not independently verified. Sources show retrieved excerpts, not proof that each answer claim is supported.
+- Retrieved text is marked as untrusted in the prompt, but prompt injection cannot be fully prevented.
+- No answer-quality benchmark is included. Retrieval quality depends on the corpus, chunking, model, and question. `scripts/eval_retrieval.py` can measure recall against a labeled JSONL set, but the repository includes no labeled benchmark.
+- No SEC downloader, upload endpoint, frontend, user history, authentication, rate limiter, or metrics exporter is included.
+- Use SEC XBRL or structured financial data for precise numeric comparisons.
