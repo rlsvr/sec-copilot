@@ -31,33 +31,18 @@ def override_rag(fake):
     app.dependency_overrides[get_rag_service_provider] = lambda: lambda: fake
 
 
-def test_health():
-    app.dependency_overrides[get_index_status_provider] = lambda: lambda: False
-    try:
-        assert client.get("/health").json() == {"status": "ok", "index": "ready"}
-    finally:
-        app.dependency_overrides.clear()
-
-
-def test_health_reports_empty_index():
-    app.dependency_overrides[get_index_status_provider] = lambda: lambda: True
-    try:
-        assert client.get("/health").json() == {"status": "ok", "index": "empty"}
-    finally:
-        app.dependency_overrides.clear()
-
-
-def test_health_reports_unavailable_index():
+def test_health_is_liveness_only():
     def unavailable():
         raise StorageError("db down")
 
+    # Even a failing database check must not affect liveness.
     app.dependency_overrides[get_index_status_provider] = lambda: unavailable
     try:
         response = client.get("/health")
     finally:
         app.dependency_overrides.clear()
-    assert response.status_code == 503
-    assert response.json() == {"status": "degraded", "index": "unavailable"}
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
 
 
 def test_ready_requires_a_reachable_model():

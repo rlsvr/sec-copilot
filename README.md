@@ -47,9 +47,9 @@ This is a research prototype. The included Markdown files are illustrative summa
    docker compose up --build -d api
    ```
 
-   The API is published on `127.0.0.1:8000`. PostgreSQL stays on Compose's private network.
+   The API is published on `127.0.0.1:8000` and PostgreSQL on `127.0.0.1:5432`, both loopback-only. If host port 5432 is taken, set `POSTGRES_HOST_PORT` (for example `POSTGRES_HOST_PORT=5434` in `.env`) and use that port in `DATABASE_URL`.
 
-   To run locally without the API container, start PostgreSQL with Compose and set `DATABASE_URL` to a host-reachable PostgreSQL address. Run `uv sync`, then `uv run uvicorn app.api:app --reload`; in this case `OLLAMA_BASE_URL` must be reachable from the host process.
+   To run locally without the API container, start PostgreSQL with Compose (`docker compose up -d db`) and override `DATABASE_URL` in your shell (keep `db` in `.env` for the container), for example `DATABASE_URL=postgresql+psycopg://rag:rag@127.0.0.1:5432/sec_rag uv run uvicorn app.api:app --reload`. `OLLAMA_BASE_URL` must be reachable from the host process.
 
 4. Index the sample filings:
 
@@ -94,6 +94,8 @@ The API and input models are in `app/api.py` and `app/models.py`. `app/rag.py` o
 
 The prototype uses 1,000-character chunks with 150-character overlap as a simple baseline. Overlap keeps a little neighboring context when a passage crosses a chunk boundary. Embeddings support semantic retrieval; PostgreSQL/pgvector keeps the index durable and shared across API processes. The indexer embeds before writing, then upserts and prunes in one database transaction so a failed write rolls back. The default prune is scoped to the files processed; global cleanup requires an explicit reset and matching corpus manifest.
 
+A whole filing can exceed a practical prompt budget, and cost grows with every question, so the service sends only the top few retrieved passages instead of a full document. The trade-off is that an answer can miss context no retrieved chunk contains; raising `RETRIEVAL_TOP_K` or the chunk size widens coverage at the cost of tokens and latency. Gemini defaults to `gemini-3.5-flash` because it supports `generateContent` on the current v1beta API and favors latency and cost for interactive questions; set `GEMINI_CHAT_MODEL` if your key cannot access it.
+
 ## Ask a question
 
 ```sh
@@ -102,7 +104,23 @@ curl -sS http://127.0.0.1:8000/api/v1/ask \
   -d '{"question":"What supply-chain risks does NVIDIA describe?","ticker":"NVDA"}'
 ```
 
-`question` is required. `ticker` is optional and is normalized to uppercase. A successful response contains an `answer` and a `sources` list with document metadata and excerpts. If no excerpts pass the retrieval threshold, the API returns HTTP 200 with an empty `sources` list.
+`question` is required. `ticker` is optional and is normalized to uppercase. A successful response contains an `answer` and a `sources` list with document metadata and excerpts. If no excerpts pass the retrieval threshold, the API returns HTTP 200 with an empty `sources` list. A successful response looks like this (excerpt shortened):
+
+```json
+{
+  "answer": "NVIDIA depends on a limited number of suppliers and faces concentration risk [nvidia-2025-risk-factors].",
+  "sources": [
+    {
+      "document_id": "nvidia-2025-risk-factors",
+      "ticker": "NVDA",
+      "filing_type": "10-K",
+      "period": "FY2025",
+      "section": "Risk Factors",
+      "excerpt": "We depend on a limited number of suppliers and contract manufacturers ..."
+    }
+  ]
+}
+```
 
 Invalid requests return HTTP 422. Model timeouts return 504, other model failures return 502, and storage failures return 503. Errors use this shape:
 
@@ -112,8 +130,8 @@ Invalid requests return HTTP 422. Model timeouts return 504, other model failure
 
 ## Health checks
 
-- `GET /health`: API and active collection check. Use for liveness.
-- `GET /ready`: database/index check plus provider model capability check. Results are cached for 10 seconds. Use for readiness.
+- `GET /health`: liveness only. Returns `{"status":"ok"}` when the process is up, even before the database is initialized or indexed. Docker Compose uses it for the container healthcheck.
+- `GET /ready`: database and active-collection check plus provider model capability check. Reports `index` as `ready`, `empty`, or `unavailable`, and `model` as `reachable` or `unreachable`; results are cached for 10 seconds. Use it for readiness and traffic routing.
 
 ## Configuration
 
@@ -136,6 +154,8 @@ Copy `.env.example` to `.env`. Common settings:
 
 The API has no authentication or rate limiting. Compose binds it to loopback for local use. Put an authenticated, rate-limited gateway in front of it before allowing access from other machines.
 
+`POSTGRES_HOST_PORT` is Compose-only: it sets the loopback host port published for PostgreSQL and defaults to `5432`.
+
 ### Local model footprint
 
 The example Ollama tags are `qwen2.5:3b` and `nomic-embed-text`. Their exact download sizes depend on the tag and quantization; check `ollama show` or the Ollama library before downloading. The chat model needs a few GB of memory in typical quantizations, and the embedding model adds memory while indexing or serving queries. CPU-only inference works but can be slow; more memory and a supported GPU improve throughput. These are practical estimates, not minimum hardware guarantees.
@@ -151,7 +171,7 @@ uv run ruff check .
 uv run uvicorn app.api:app --reload
 ```
 
-To run database-backed tests, start PostgreSQL and the configured model, index the files, then run:
+To run database-backed tests, start Compose PostgreSQL (`docker compose up -d db`), point `DATABASE_URL` at its loopback host port, index the files, then run:
 
 ```sh
 RUN_INTEGRATION_TESTS=1 uv run pytest -m integration
@@ -172,7 +192,7 @@ The score threshold is a starting point, not a calibrated relevance probability.
 Run the evaluation against the configured database and embedding model:
 
 ```sh
-python3 scripts/eval_retrieval.py --questions labels.jsonl
+uv run python scripts/eval_retrieval.py --questions labels.jsonl
 ```
 
 It reports recall@k and the expected document's similarity score. The repository does not include a labeled evaluation set.
@@ -180,7 +200,7 @@ It reports recall@k and the expected document's similarity score. The repository
 For a bounded local API load test:
 
 ```sh
-python3 scripts/load_test.py --requests 20 --concurrency 5
+uv run python scripts/load_test.py --requests 20 --concurrency 5
 ```
 
 This sends real model and database requests. Increase load gradually and only test systems you own or are authorized to use.

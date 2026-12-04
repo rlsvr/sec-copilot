@@ -150,12 +150,9 @@ async def request_logging(request: Request, call_next):
 
 
 @app.get("/health")
-def health(index_empty: Annotated[Callable[[], bool], Depends(get_index_status_provider)]):
-    try:
-        empty = index_empty()
-    except StorageError:
-        return JSONResponse(status_code=503, content={"status": "degraded", "index": "unavailable"})
-    return {"status": "ok", "index": "empty" if empty else "ready"}
+def health():
+    """Liveness only: the process is up. Readiness (DB, index, models) is /ready."""
+    return {"status": "ok"}
 
 
 @app.get("/ready")
