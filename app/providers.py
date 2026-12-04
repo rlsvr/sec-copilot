@@ -13,12 +13,17 @@ class _TimeoutEmbeddingClient:
         self._client = client
         self._timeout = timeout
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
     def embed_content(self, *args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("timeout", self._timeout)
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
         return self._client.embed_content(*args, **kwargs)
 
     def batch_embed_contents(self, *args: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("timeout", self._timeout)
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
         return self._client.batch_embed_contents(*args, **kwargs)
 
 

@@ -58,3 +58,8 @@ def test_gemini_embeddings_pass_timeout_to_sdk(monkeypatch):
     assert embeddings.embed_documents(["d1", "d2"]) == [[0.1], [0.2]]
     assert sdk_client.embed_content.call_args.kwargs["timeout"] == 12
     assert sdk_client.batch_embed_contents.call_args.kwargs["timeout"] == 12
+    embeddings.client.embed_content("request", timeout=None)
+    embeddings.client.batch_embed_contents("request", timeout=None)
+    assert sdk_client.embed_content.call_args.kwargs["timeout"] == 12
+    assert sdk_client.batch_embed_contents.call_args.kwargs["timeout"] == 12
+    assert embeddings.client._client is sdk_client
