@@ -37,7 +37,7 @@ docker compose exec api sec-rag-index
 
 Re-running `sec-rag-index` upserts the current chunks and deletes chunks in the active collection that no longer exist in `data/filings`, so edits, deletions, and chunk-size changes do not leave stale excerpts behind. Use `docker compose exec api sec-rag-index --reset` to drop and rebuild only the currently configured provider/model collection.
 
-To run Ollama in Compose instead, use `docker compose --profile local-model up -d ollama`, pull models with `docker compose exec ollama ollama pull qwen2.5:3b` and `docker compose exec ollama ollama pull nomic-embed-text`. Set `OLLAMA_BASE_URL=http://ollama:11434` in `.env`, then restart the API. The Compose environment uses `.env` values and falls back to the service URL when unset.
+To run Ollama in Compose instead, use `docker compose --profile local-model up -d ollama`, pull models with `docker compose exec ollama ollama pull qwen2.5:3b` and `docker compose exec ollama ollama pull nomic-embed-text`. Set `OLLAMA_BASE_URL=http://ollama:11434` in `.env`, then restart the API. The Compose environment uses `.env` values and falls back to the host Ollama URL when unset.
 
 Check health and ask a question:
 
