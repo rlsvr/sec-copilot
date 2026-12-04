@@ -10,9 +10,9 @@ Markdown filings -> CLI chunker -> embeddings -> PostgreSQL + pgvector
 HTTP /ask -> LangGraph retrieval -> no-results or generate -> answer + exact source excerpts
 ```
 
-FastAPI owns request validation and HTTP errors. `app/rag.py` defines the LangGraph retrieval/generation flow; `app/providers.py` builds Gemini or Ollama model clients; `app/storage.py` configures PGVector and cosine distance; `app/indexer.py` parses and chunks Markdown; `app/config.py` validates environment settings. Provider/model-specific collections prevent incompatible embedding spaces from mixing. The included sample excerpts are illustrative, summarized teaching data, not verbatim SEC filings.
+FastAPI owns request validation and HTTP errors. `app/rag.py` defines the LangGraph retrieval/generation flow against LangChain core interfaces (`VectorStore`, `Embeddings`, and `BaseChatModel`), without importing vendor-specific Gemini, Ollama, or PGVector classes. `app/providers.py` builds provider clients; `app/storage.py` configures PGVector and cosine distance; `app/indexer.py` parses and chunks Markdown; `app/config.py` validates environment settings. Provider/model-specific collections prevent incompatible embedding spaces from mixing. The included sample excerpts are illustrative, summarized teaching data, not verbatim SEC filings.
 
-The indexer defaults to 1,000-character chunks with 150-character overlap: a compact baseline that keeps adjacent context, not a tuned optimum. PostgreSQL/pgvector provides durable shared storage and metadata filters. Gemini is the hosted mode; Ollama is the free local mode, with lower speed/quality expected from a small local model. RAG trades some whole-document context for bounded prompt size and source traceability; full-context prompting can be stronger for a single filing, while retrieval is useful across a growing archive.
+The indexer defaults to 1,000-character chunks with 150-character overlap: a compact baseline that keeps adjacent context, not a tuned optimum. Re-indexing unchanged files without `--reset` reuses deterministic chunk IDs; when a file changes, use `--reset` to remove its stale chunks. PostgreSQL/pgvector provides durable shared storage and metadata filters. Gemini is the hosted mode; Ollama is the free local mode, with lower speed/quality expected from a small local model. RAG trades some whole-document context for bounded prompt size and source traceability; full-context prompting can be stronger for a single filing, while retrieval is useful across a growing archive.
 
 ## Run with Docker
 
@@ -46,13 +46,28 @@ curl http://localhost:8000/health
 curl -X POST http://localhost:8000/api/v1/ask \
   -H 'Content-Type: application/json' \
   -d '{"question":"What supply-chain risks does NVIDIA describe?","ticker":"NVDA"}'
+curl -X POST http://localhost:8000/api/v1/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"What risks are described for an unknown company?","ticker":"UNKNOWN"}'
+```
+
+A successful response includes the answer and source metadata with the retrieved excerpt; no relevant matches return HTTP 200 with an empty `sources` list:
+
+```json
+{"answer":"NVIDIA describes supply-chain risks... [Source: nvidia-2025-risk-factors]","sources":[{"document_id":"nvidia-2025-risk-factors","ticker":"NVDA","filing_type":"10-K","period":"FY2025","section":"Risk Factors","excerpt":"The company relies on a limited number of suppliers..."}]}
+```
+
+Errors use one JSON envelope, for example an invalid request returns HTTP 422:
+
+```json
+{"error":{"code":"invalid_request","message":"Invalid or incomplete request.","details":[{"field":"question","type":"missing"}]}}
 ```
 
 Interactive API docs: <http://localhost:8000/docs>.
 
 ## Gemini mode
 
-Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. The configured Gemini chat and embedding models are used through the same provider interface. API access and quotas may require an account or billing configuration. Gemini is a convenient hosted option; Ollama is the no-paid-key local option. Each provider/model uses its own vector collection, so rerun `sec-rag-index` after switching providers or embedding models.
+Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. Defaults are `gemini-2.5-flash` for chat and `models/gemini-embedding-001` for embeddings: the Flash model is selected for responsive, cost-conscious answers, while the embedding model provides a dedicated text-vector representation for retrieval. API access and quotas may require an account or billing configuration. Ollama is the no-paid-key local option. Each provider/model uses its own vector collection, so rerun `sec-rag-index` after switching providers or embedding models.
 
 ## Development and tests
 
@@ -67,7 +82,7 @@ uv run uvicorn app.api:app --reload
 
 For host-run development, set `DATABASE_URL` and `OLLAMA_BASE_URL` to `localhost` endpoints instead of the Docker service names in `.env.example`.
 
-Tests use fakes and do not call PostgreSQL, Gemini, or Ollama. Request logs include a request ID, status, duration, ticker, retrieved count, and configured provider. For an end-to-end test, start PostgreSQL and the configured model, index the sample data, then run `RUN_INTEGRATION_TESTS=1 uv run pytest -m integration`.
+`uv run pytest` uses fakes and covers request validation (`422`), successful retrieval and no-match responses (`200`, with empty `sources` for no match), provider errors (`502`), timeouts (`504`), and storage errors (`503`), without external service calls. These responses use the `{"error":{"code":"...","message":"..."}}` envelope for errors. Request logs include a request ID, status, duration, ticker, retrieved count, and configured provider. For an end-to-end test, start PostgreSQL and the configured model, index the sample data, then run `RUN_INTEGRATION_TESTS=1 uv run pytest -m integration`.
 
 ## Local model requirements and limits
 
