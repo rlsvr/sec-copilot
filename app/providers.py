@@ -8,7 +8,9 @@ from app.config import Settings
 
 def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
     if settings.llm_provider == "gemini":
-        key = settings.gemini_api_key.get_secret_value()
+        if not settings.gemini_api_key or not settings.gemini_api_key.get_secret_value().strip():
+            raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
+        key = settings.gemini_api_key.get_secret_value().strip()
         return (
             ChatGoogleGenerativeAI(
                 model=settings.gemini_chat_model,
@@ -20,7 +22,7 @@ def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
             GoogleGenerativeAIEmbeddings(
                 model=settings.gemini_embedding_model,
                 google_api_key=key,
-                client_options={"api_endpoint": "generativelanguage.googleapis.com"},
+                request_options={"timeout": settings.model_timeout_seconds},
             ),
         )
     return (

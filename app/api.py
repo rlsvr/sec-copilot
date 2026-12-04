@@ -83,7 +83,7 @@ async def storage_error_handler(_: Request, exc: StorageError) -> JSONResponse:
 
 @app.exception_handler(Exception)
 async def unexpected_error_handler(_: Request, exc: Exception) -> JSONResponse:
-    logger.error("unhandled_error", error_type=type(exc).__name__)
+    logger.exception("unhandled_error", error_type=type(exc).__name__)
     return JSONResponse(
         status_code=500,
         content={"error": {"code": "internal_error", "message": "An internal error occurred."}},

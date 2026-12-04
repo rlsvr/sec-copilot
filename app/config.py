@@ -29,7 +29,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_gemini_key(self) -> "Settings":
-        if self.llm_provider == "gemini" and not self.gemini_api_key:
+        if self.llm_provider == "gemini" and not (
+            self.gemini_api_key and self.gemini_api_key.get_secret_value().strip()
+        ):
             raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
         return self
 
