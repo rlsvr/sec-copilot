@@ -51,6 +51,8 @@ curl -X POST http://localhost:8000/api/v1/ask \
   -d '{"question":"What risks are described for an unknown company?","ticker":"UNKNOWN"}'
 ```
 
+`/health` reports `index` as `ready`, `empty` (with a startup warning when the active collection has no chunks), or `unavailable` (HTTP 503 when the collection check fails).
+
 A successful response includes the answer and source metadata with the retrieved excerpt; no relevant matches return HTTP 200 with an empty `sources` list:
 
 ```json
@@ -65,9 +67,19 @@ Errors use one JSON envelope, for example an invalid request returns HTTP 422:
 
 Interactive API docs: <http://localhost:8000/docs>.
 
+### Local load test
+
+With the API and its configured database/model running, send a bounded concurrent test (default: 100 requests, 20 workers):
+
+```sh
+python3 scripts/load_test.py --requests 100 --concurrency 20
+```
+
+Increase `--requests` and `--concurrency` gradually. This uses real model and database calls, so it can consume provider quota and load your machine; run only against your own local or authorized deployment. Reports throughput, mean/p95/max latency, status counts, and transport/5xx failures.
+
 ## Gemini mode
 
-Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. Defaults are `gemini-2.5-flash` for chat and `models/gemini-embedding-001` for embeddings: the Flash model is selected for responsive, cost-conscious answers, while the embedding model provides a dedicated text-vector representation for retrieval. API access and quotas may require an account or billing configuration. Ollama is the no-paid-key local option. Each provider/model uses its own vector collection, so rerun `sec-rag-index` after switching providers or embedding models.
+Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. Defaults are `gemini-3.5-flash` for chat and `models/gemini-embedding-001` for embeddings: the Flash model is selected for responsive, cost-conscious answers, while the embedding model provides a dedicated text-vector representation for retrieval. Older models such as `gemini-2.5-flash` may be unavailable to new API keys, so keep `GEMINI_CHAT_MODEL` on a model your key can access. API access and quotas may require an account or billing configuration. Ollama is the no-paid-key local option. Each provider/model uses its own vector collection, so rerun `sec-rag-index` after switching providers or embedding models: without that step the new collection is empty and `/ask` returns HTTP 200 with an empty `sources` list instead of an error.
 
 ## Development and tests
 
@@ -80,7 +92,7 @@ uv run ruff check .
 uv run uvicorn app.api:app --reload
 ```
 
-For host-run development, set `DATABASE_URL` and `OLLAMA_BASE_URL` to `localhost` endpoints instead of the Docker service names in `.env.example`.
+The database is reachable by the API over Compose's private network as `db:5432`; its port is not published to the host. For host-run development, publish a loopback-only port explicitly (for example `127.0.0.1:55432:5432`) and set `DATABASE_URL` to that local port, alongside setting `OLLAMA_BASE_URL` to a host-reachable endpoint.
 
 `uv run pytest` uses fakes and covers request validation (`422`), successful retrieval and no-match responses (`200`, with empty `sources` for no match), provider errors (`502`), timeouts (`504`), and storage errors (`503`), without external service calls. These responses use the `{"error":{"code":"...","message":"..."}}` envelope for errors. Request logs include a request ID, status, duration, ticker, retrieved count, and configured provider. For an end-to-end test, start PostgreSQL and the configured model, index the sample data, then run `RUN_INTEGRATION_TESTS=1 uv run pytest -m integration`.
 

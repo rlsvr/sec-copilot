@@ -3,7 +3,7 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from app.api import app, get_rag_service_provider
+from app.api import app, get_index_status_provider, get_rag_service_provider
 from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
 
 client = TestClient(app)
@@ -27,7 +27,32 @@ def override_rag(fake):
 
 
 def test_health():
-    assert client.get("/health").json() == {"status": "ok"}
+    app.dependency_overrides[get_index_status_provider] = lambda: lambda: False
+    try:
+        assert client.get("/health").json() == {"status": "ok", "index": "ready"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_health_reports_empty_index():
+    app.dependency_overrides[get_index_status_provider] = lambda: lambda: True
+    try:
+        assert client.get("/health").json() == {"status": "ok", "index": "empty"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_health_reports_unavailable_index():
+    def unavailable():
+        raise StorageError("db down")
+
+    app.dependency_overrides[get_index_status_provider] = lambda: unavailable
+    try:
+        response = client.get("/health")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "index": "unavailable"}
 
 
 def test_success_returns_sources_and_normalizes_ticker():

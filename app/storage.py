@@ -1,6 +1,10 @@
+from functools import lru_cache
+
 from langchain_core.embeddings import Embeddings
 from langchain_postgres import PGVector
 from langchain_postgres.vectorstores import DistanceStrategy
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
 
 from app.config import Settings
 from app.errors import StorageError
@@ -13,6 +17,28 @@ def collection_name(settings: Settings) -> str:
         model = settings.ollama_embedding_model
     safe_model = "".join(char if char.isalnum() else "_" for char in model).strip("_").lower()
     return f"sec_filing_chunks__{settings.llm_provider}__{safe_model}"
+
+
+@lru_cache
+def _engine(database_url: str) -> Engine:
+    return create_engine(database_url)
+
+
+def collection_is_empty(settings: Settings) -> bool:
+    try:
+        with _engine(settings.database_url).connect() as conn:
+            exists = conn.execute(
+                text(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM langchain_pg_embedding e "
+                    "JOIN langchain_pg_collection c ON c.uuid = e.collection_id "
+                    "WHERE c.name = :name)"
+                ),
+                {"name": collection_name(settings)},
+            ).scalar_one()
+    except Exception as exc:
+        raise StorageError("Collection check failed") from exc
+    return not exists
 
 
 def build_vector_store(

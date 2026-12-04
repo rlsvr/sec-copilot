@@ -2,6 +2,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Annotated
 
@@ -16,7 +17,7 @@ from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
 from app.models import AskRequest, AskResponse, Source
 from app.providers import build_models
 from app.rag import RagService
-from app.storage import build_vector_store
+from app.storage import build_vector_store, collection_is_empty, collection_name
 
 logging.basicConfig(level=logging.INFO)
 structlog.configure(
@@ -43,7 +44,26 @@ def get_rag_service_provider() -> Callable[[], RagService]:
     return get_rag_service
 
 
-app = FastAPI(title="SEC Filing Research API", version="0.1.0")
+def get_index_status_provider() -> Callable[[], bool]:
+    return lambda: collection_is_empty(get_settings())
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings = get_settings()
+    try:
+        if collection_is_empty(settings):
+            logger.warning(
+                "active_collection_empty",
+                provider=settings.llm_provider,
+                collection=collection_name(settings),
+            )
+    except StorageError:
+        logger.warning("collection_check_failed", provider=settings.llm_provider)
+    yield
+
+
+app = FastAPI(title="SEC Filing Research API", version="0.1.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -119,8 +139,12 @@ async def request_logging(request: Request, call_next):
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(index_empty: Annotated[Callable[[], bool], Depends(get_index_status_provider)]):
+    try:
+        empty = index_empty()
+    except StorageError:
+        return JSONResponse(status_code=503, content={"status": "degraded", "index": "unavailable"})
+    return {"status": "ok", "index": "empty" if empty else "ready"}
 
 
 @app.post("/api/v1/ask", response_model=AskResponse)
