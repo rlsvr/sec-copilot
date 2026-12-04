@@ -184,3 +184,31 @@ def test_storage_error_is_service_unavailable():
         app.dependency_overrides.clear()
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "storage_error"
+
+
+def test_valid_request_id_is_echoed():
+    override_rag(FakeRag())
+    try:
+        response = client.post(
+            "/api/v1/ask",
+            json={"question": "Question"},
+            headers={"X-Request-ID": "abc-123"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert response.headers["X-Request-ID"] == "abc-123"
+
+
+def test_invalid_request_id_is_replaced():
+    override_rag(FakeRag())
+    try:
+        response = client.post(
+            "/api/v1/ask",
+            json={"question": "Question"},
+            headers={"X-Request-ID": "bad value"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    request_id = response.headers["X-Request-ID"]
+    assert request_id != "bad value"
+    assert len(request_id) == 36

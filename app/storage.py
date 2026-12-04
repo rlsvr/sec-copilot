@@ -1,6 +1,5 @@
 import hashlib
-from collections.abc import Iterator
-from contextlib import contextmanager
+import json
 from functools import lru_cache
 from typing import Any
 
@@ -25,7 +24,9 @@ def collection_name(settings: Settings) -> str:
     else:
         model = settings.ollama_embedding_model
     safe_model = "".join(char if char.isalnum() else "_" for char in model).strip("_").lower()
-    return f"sec_filing_chunks__{settings.llm_provider}__{safe_model}"
+    # The hash keeps models whose sanitized names collide (model-a / model_a) in separate collections.
+    digest = hashlib.sha256(f"{settings.llm_provider}:{model}".encode()).hexdigest()[:8]
+    return f"sec_filing_chunks__{settings.llm_provider}__{safe_model}__{digest}"
 
 
 def engine_args(statement_timeout_ms: int) -> dict[str, Any]:
@@ -63,67 +64,94 @@ def collection_is_empty(settings: Settings) -> bool:
     return not exists
 
 
-def delete_stale_document_chunks(settings: Settings, document_id: str, keep_ids: list[str]) -> int:
-    """Delete chunks of one filing that are no longer part of its current index.
+_UPSERT_CHUNK = text(
+    "INSERT INTO langchain_pg_embedding (id, collection_id, embedding, document, cmetadata) "
+    "VALUES (:id, CAST(:collection_id AS uuid), CAST(:embedding AS vector), :document, "
+    "CAST(:cmetadata AS jsonb)) "
+    "ON CONFLICT (id) DO UPDATE SET collection_id = EXCLUDED.collection_id, "
+    "embedding = EXCLUDED.embedding, document = EXCLUDED.document, "
+    "cmetadata = EXCLUDED.cmetadata"
+)
 
-    Scoped to a single document so indexing a partial input directory cannot delete
-    chunks belonging to filings that were not part of this run.
+_DELETE_DOCUMENT_CHUNKS = text(
+    "DELETE FROM langchain_pg_embedding e USING langchain_pg_collection c "
+    "WHERE e.collection_id = c.uuid AND c.name = :name "
+    "AND e.cmetadata ->> 'document_id' = :document_id "
+    "AND e.id <> ALL(:keep)"
+)
+
+_DELETE_STALE_CHUNKS = text(
+    "DELETE FROM langchain_pg_embedding e USING langchain_pg_collection c "
+    "WHERE e.collection_id = c.uuid AND c.name = :name "
+    "AND e.id <> ALL(:keep)"
+)
+
+
+def _lock_key(name: str) -> int:
+    return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
+
+
+def write_index(
+    settings: Settings,
+    *,
+    texts: list[str],
+    vectors: list[list[float]],
+    metadatas: list[dict[str, Any]],
+    ids: list[str],
+    ids_by_document: dict[str, list[str]],
+    prune: bool = False,
+) -> int:
+    """Upsert chunks and prune stale ones in one transaction.
+
+    Readers see either the old index or the new one, never a mix, and any failure
+    rolls the whole run back. ``prune`` also removes chunks of filings absent from
+    this run, so callers must verify the input is the complete corpus first.
     """
+    lengths = {len(texts), len(vectors), len(metadatas), len(ids)}
+    if len(lengths) != 1:
+        raise StorageError("Index write input length mismatch")
+    name = collection_name(settings)
+    rows = [
+        {
+            "id": chunk_id,
+            "collection_id": None,
+            "embedding": str(vector),
+            "document": text,
+            "cmetadata": json.dumps(metadata),
+        }
+        for chunk_id, text, vector, metadata in zip(ids, texts, vectors, metadatas)
+    ]
     try:
         with _engine(settings.database_url, settings.db_statement_timeout_ms).begin() as conn:
-            result = conn.execute(
+            conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _lock_key(name)})
+            conn.execute(
                 text(
-                    "DELETE FROM langchain_pg_embedding e "
-                    "USING langchain_pg_collection c "
-                    "WHERE e.collection_id = c.uuid AND c.name = :name "
-                    "AND e.cmetadata ->> 'document_id' = :document_id "
-                    "AND e.id <> ALL(:keep)"
+                    "INSERT INTO langchain_pg_collection (uuid, name, cmetadata) "
+                    "VALUES (gen_random_uuid(), :name, '{}'::json) "
+                    "ON CONFLICT (name) DO NOTHING"
                 ),
-                {
-                    "name": collection_name(settings),
-                    "document_id": document_id,
-                    "keep": keep_ids,
-                },
+                {"name": name},
             )
+            collection_id = conn.execute(
+                text("SELECT uuid FROM langchain_pg_collection WHERE name = :name"),
+                {"name": name},
+            ).scalar_one()
+            for row in rows:
+                row["collection_id"] = str(collection_id)
+            conn.execute(_UPSERT_CHUNK, rows)
+            pruned = 0
+            for document_id, document_ids in ids_by_document.items():
+                pruned += conn.execute(
+                    _DELETE_DOCUMENT_CHUNKS,
+                    {"name": name, "document_id": document_id, "keep": document_ids},
+                ).rowcount
+            if prune:
+                pruned += conn.execute(_DELETE_STALE_CHUNKS, {"name": name, "keep": ids}).rowcount
+    except StorageError:
+        raise
     except Exception as exc:
-        raise StorageError("Stale chunk cleanup failed") from exc
-    return result.rowcount
-
-
-def delete_stale_chunks(settings: Settings, keep_ids: list[str]) -> int:
-    """Delete every chunk in the active collection that is not part of the current index."""
-    try:
-        with _engine(settings.database_url, settings.db_statement_timeout_ms).begin() as conn:
-            result = conn.execute(
-                text(
-                    "DELETE FROM langchain_pg_embedding e "
-                    "USING langchain_pg_collection c "
-                    "WHERE e.collection_id = c.uuid AND c.name = :name "
-                    "AND e.id <> ALL(:keep)"
-                ),
-                {"name": collection_name(settings), "keep": keep_ids},
-            )
-    except Exception as exc:
-        raise StorageError("Stale chunk cleanup failed") from exc
-    return result.rowcount
-
-
-@contextmanager
-def index_lock(settings: Settings) -> Iterator[None]:
-    """Serialize index runs for one collection. The lock dies with the connection."""
-    key = int.from_bytes(hashlib.sha256(collection_name(settings).encode()).digest()[:8], "big", signed=True)
-    try:
-        conn = _engine(settings.database_url, settings.db_statement_timeout_ms).connect()
-        conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": key})
-    except Exception as exc:
-        raise StorageError("Index lock failed") from exc
-    try:
-        yield
-    finally:
-        try:
-            conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
-        finally:
-            conn.close()
+        raise StorageError("Index write failed") from exc
+    return pruned
 
 
 def build_vector_store(settings: Settings, embeddings: Embeddings) -> PGVector:

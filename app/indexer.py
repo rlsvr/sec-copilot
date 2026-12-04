@@ -9,15 +9,10 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import get_settings
 from app.providers import build_models
-from app.storage import (
-    build_vector_store,
-    collection_name,
-    delete_stale_chunks,
-    delete_stale_document_chunks,
-    index_lock,
-)
+from app.storage import build_vector_store, collection_name, write_index
 
 EMBED_BATCH_SIZE = 64
+MANIFEST_NAME = "MANIFEST"
 
 
 def parse_markdown(path: Path) -> Document:
@@ -26,8 +21,20 @@ def parse_markdown(path: Path) -> Document:
     if not match:
         raise ValueError(f"Missing YAML frontmatter: {path}")
     header, body = match.groups()
-    metadata = dict(line.split(":", 1) for line in header.splitlines() if ":" in line)
-    metadata = {key.strip(): value.strip().strip("'\"") for key, value in metadata.items()}
+    metadata = {}
+    for raw_line in header.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(f"Malformed frontmatter line in {path}: {line!r}")
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Empty frontmatter key in {path}")
+        if key in metadata:
+            raise ValueError(f"Duplicate frontmatter field {key!r} in {path}")
+        metadata[key] = value.strip().strip("'\"")
     required = {"ticker", "filing_type", "period", "section"}
     if not all(metadata.get(field) for field in required):
         raise ValueError(f"Missing or empty frontmatter fields in {path}")
@@ -36,20 +43,38 @@ def parse_markdown(path: Path) -> Document:
     return Document(page_content=body.strip(), metadata=metadata)
 
 
+def load_manifest(path: Path) -> set[str]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ValueError(f"Cannot read the --reset manifest at {path}") from exc
+    return {line.strip() for line in lines if line.strip() and not line.strip().startswith("#")}
+
+
 def make_chunk_id(col_name: str, document_id: str, index: int, content: str) -> str:
     return hashlib.sha256(f"{col_name}:{document_id}:{index}:{content}".encode()).hexdigest()
 
 
-def index_documents(prune: bool = False) -> dict[str, int]:
+def index_documents(prune: bool = False, manifest: Path | None = None) -> dict[str, int]:
     settings = get_settings()
+    paths = sorted(settings.documents_dir.glob("*.md"))
+    if not paths:
+        raise ValueError(f"No Markdown filings found in {settings.documents_dir}")
+    if prune:
+        # Global pruning assumes this run is the complete corpus; make that explicit.
+        expected = load_manifest(manifest or settings.documents_dir / MANIFEST_NAME)
+        found = {path.name for path in paths}
+        if found != expected:
+            raise ValueError(
+                "Manifest mismatch for --reset: "
+                f"missing={sorted(expected - found)} unexpected={sorted(found - expected)}"
+            )
     _, embeddings = build_models(settings)
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=settings.chunk_size,
         chunk_overlap=settings.chunk_overlap,
     )
-    docs = [parse_markdown(path) for path in sorted(settings.documents_dir.glob("*.md"))]
-    if not docs:
-        raise ValueError(f"No Markdown filings found in {settings.documents_dir}")
+    docs = [parse_markdown(path) for path in paths]
     chunks = splitter.split_documents(docs)
     collection = collection_name(settings)
     for index, chunk in enumerate(chunks):
@@ -68,18 +93,17 @@ def index_documents(prune: bool = False) -> dict[str, int]:
     vectors = []
     for start in range(0, len(texts), EMBED_BATCH_SIZE):
         vectors.extend(embeddings.embed_documents(texts[start : start + EMBED_BATCH_SIZE]))
-    with index_lock(settings):
-        store = build_vector_store(settings, embeddings)
-        store.add_embeddings(
-            texts=texts,
-            embeddings=vectors,
-            metadatas=[chunk.metadata for chunk in chunks],
-            ids=ids,
-        )
-        # Per-document prune by default: a partial input directory leaves other filings intact.
-        for document_id, document_ids in ids_by_document.items():
-            delete_stale_document_chunks(settings, document_id, document_ids)
-        pruned = delete_stale_chunks(settings, ids) if prune else 0
+    # Ensure the extension, tables and collection exist before the atomic write.
+    build_vector_store(settings, embeddings)
+    pruned = write_index(
+        settings,
+        texts=texts,
+        vectors=vectors,
+        metadatas=[chunk.metadata for chunk in chunks],
+        ids=ids,
+        ids_by_document=ids_by_document,
+        prune=prune,
+    )
     return {"documents": len(docs), "chunks_indexed": len(chunks), "chunks_pruned": pruned}
 
 
@@ -88,10 +112,15 @@ def main() -> None:
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="Also delete chunks of filings that are no longer in the documents directory",
+        help="Also delete chunks of filings not listed in the documents manifest",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        help=f"Corpus manifest used to verify --reset (default: DOCUMENTS_DIR/{MANIFEST_NAME})",
     )
     args = parser.parse_args()
-    result = index_documents(prune=args.reset)
+    result = index_documents(prune=args.reset, manifest=args.manifest)
     print(json.dumps(result))
 
 

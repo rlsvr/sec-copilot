@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 import urllib.request
@@ -43,8 +44,15 @@ def _build_gemini_embeddings(settings: Settings, key: str) -> Embeddings:
     return embeddings
 
 
-def _get_json(url: str, headers: dict[str, str] | None = None) -> Any | None:
-    request = urllib.request.Request(url, headers=headers or {})
+def _get_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+) -> Any | None:
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url, data=data, headers=headers or {})
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, timeout=MODEL_PROBE_TIMEOUT_SECONDS) as response:
             if not 200 <= response.status < 300:
@@ -54,34 +62,45 @@ def _get_json(url: str, headers: dict[str, str] | None = None) -> Any | None:
         return None
 
 
-def _ollama_models_available(settings: Settings) -> bool:
-    data = _get_json(f"{settings.ollama_base_url.rstrip('/')}/api/tags")
+def _ollama_model_supports(settings: Settings, model: str, capability: str) -> bool:
+    data = _get_json(
+        f"{settings.ollama_base_url.rstrip('/')}/api/show",
+        payload={"model": model},
+    )
     if not isinstance(data, dict):
         return False
-    names = {model.get("name", "") for model in data.get("models", []) if isinstance(model, dict)}
-    names |= {name[: -len(":latest")] for name in names if name.endswith(":latest")}
-    return {settings.ollama_chat_model, settings.ollama_embedding_model} <= names
+    capabilities = data.get("capabilities")
+    # Older Ollama builds omit capabilities; a successful lookup is the best check then.
+    return capability in capabilities if isinstance(capabilities, list) else True
 
 
-def _gemini_model_available(key: str, model: str) -> bool:
-    model_id = model.removeprefix("models/")
-    return _get_json(f"{GEMINI_API_BASE}/models/{model_id}", {"x-goog-api-key": key}) is not None
+def _gemini_model_supports(key: str, model: str, method: str) -> bool:
+    data = _get_json(
+        f"{GEMINI_API_BASE}/models/{model.removeprefix('models/')}",
+        {"x-goog-api-key": key},
+    )
+    if not isinstance(data, dict):
+        return False
+    methods = data.get("supportedGenerationMethods")
+    return method in methods if isinstance(methods, list) else True
 
 
 def _probe_models(settings: Settings) -> bool:
     if settings.llm_provider == "ollama":
-        return _ollama_models_available(settings)
+        return _ollama_model_supports(
+            settings, settings.ollama_chat_model, "completion"
+        ) and _ollama_model_supports(settings, settings.ollama_embedding_model, "embedding")
     key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
-    return _gemini_model_available(key, settings.gemini_chat_model) and _gemini_model_available(
-        key, settings.gemini_embedding_model
-    )
+    return _gemini_model_supports(
+        key, settings.gemini_chat_model, "generateContent"
+    ) and _gemini_model_supports(key, settings.gemini_embedding_model, "embedContent")
 
 
 _probe_cache: dict[tuple[str, ...], tuple[float, bool]] = {}
 
 
 def model_reachable(settings: Settings) -> bool:
-    """Ready if the configured chat and embedding models exist on the backend."""
+    """Ready if the configured models exist and support the required operations."""
     key = (
         settings.llm_provider,
         settings.ollama_base_url,
@@ -89,6 +108,10 @@ def model_reachable(settings: Settings) -> bool:
         settings.ollama_embedding_model,
         settings.gemini_chat_model,
         settings.gemini_embedding_model,
+        # Credential changes must not reuse an earlier probe result.
+        hashlib.sha256(
+            (settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else "").encode()
+        ).hexdigest()[:12],
     )
     now = time.monotonic()
     cached = _probe_cache.get(key)

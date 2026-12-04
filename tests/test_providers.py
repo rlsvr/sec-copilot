@@ -83,17 +83,20 @@ def test_gemini_chat_limits_output_tokens(monkeypatch):
     assert captured["max_output_tokens"] == 1024
 
 
-def test_model_reachable_requires_the_configured_models(monkeypatch):
+def test_model_reachable_requires_capable_models(monkeypatch):
     from app import providers
 
     providers._probe_cache.clear()
     calls = []
 
-    def fake_get_json(url, headers=None):
-        calls.append((url, headers))
-        if url.endswith("/api/tags"):
-            return {"models": [{"name": "chat:7b"}, {"name": "embed:latest"}]}
-        return {"name": url.rsplit("/", 1)[-1]}
+    def fake_get_json(url, headers=None, payload=None):
+        calls.append((url, headers, payload))
+        if url.endswith("/api/show"):
+            model = payload["model"]
+            return {"capabilities": ["completion"] if model == "chat:7b" else ["embedding"]}
+        if url.endswith("gemini-3.5-flash"):
+            return {"supportedGenerationMethods": ["generateContent"]}
+        return {"supportedGenerationMethods": ["embedContent"]}
 
     monkeypatch.setattr(providers, "_get_json", fake_get_json)
 
@@ -105,31 +108,38 @@ def test_model_reachable_requires_the_configured_models(monkeypatch):
         ollama_embedding_model="embed",
     )
     assert providers.model_reachable(ollama)
-    assert calls[-1] == ("http://host:11434/api/tags", None)
+    assert calls[:2] == [
+        ("http://host:11434/api/show", None, {"model": "chat:7b"}),
+        ("http://host:11434/api/show", None, {"model": "embed"}),
+    ]
 
     gemini = Settings(_env_file=None, llm_provider="gemini", gemini_api_key="secret")
     assert providers.model_reachable(gemini)
-    assert calls[-2:] == [
-        (f"{providers.GEMINI_API_BASE}/models/gemini-3.5-flash", {"x-goog-api-key": "secret"}),
-        (f"{providers.GEMINI_API_BASE}/models/gemini-embedding-001", {"x-goog-api-key": "secret"}),
+    assert calls[2:] == [
+        (f"{providers.GEMINI_API_BASE}/models/gemini-3.5-flash", {"x-goog-api-key": "secret"}, None),
+        (
+            f"{providers.GEMINI_API_BASE}/models/gemini-embedding-001",
+            {"x-goog-api-key": "secret"},
+            None,
+        ),
     ]
 
 
-def test_model_reachable_is_false_when_a_model_is_missing(monkeypatch):
+def test_model_reachable_is_false_when_a_model_lacks_the_capability(monkeypatch):
     from app import providers
 
     providers._probe_cache.clear()
     monkeypatch.setattr(
         providers,
         "_get_json",
-        lambda url, headers=None: {"models": [{"name": "chat:7b"}]},
+        lambda url, headers=None, payload=None: {"capabilities": ["embedding"]},
     )
 
     ollama = Settings(
         _env_file=None,
         llm_provider="ollama",
         ollama_chat_model="chat:7b",
-        ollama_embedding_model="missing",
+        ollama_embedding_model="embed",
     )
 
     assert providers.model_reachable(ollama) is False
@@ -143,7 +153,8 @@ def test_model_probe_is_cached(monkeypatch):
     monkeypatch.setattr(
         providers,
         "_get_json",
-        lambda url, headers=None: calls.append(url) or {"models": [{"name": "chat"}, {"name": "embed"}]},
+        lambda url, headers=None, payload=None: calls.append(url)
+        or {"capabilities": ["completion", "embedding"]},
     )
     settings = Settings(
         _env_file=None,
@@ -154,7 +165,28 @@ def test_model_probe_is_cached(monkeypatch):
 
     assert providers.model_reachable(settings)
     assert providers.model_reachable(settings)
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+
+def test_model_probe_cache_key_includes_the_gemini_credential(monkeypatch):
+    from app import providers
+
+    providers._probe_cache.clear()
+    calls = []
+    monkeypatch.setattr(
+        providers,
+        "_get_json",
+        lambda url, headers=None, payload=None: calls.append(url)
+        or {"supportedGenerationMethods": ["generateContent", "embedContent"]},
+    )
+
+    assert providers.model_reachable(
+        Settings(_env_file=None, llm_provider="gemini", gemini_api_key="first")
+    )
+    assert providers.model_reachable(
+        Settings(_env_file=None, llm_provider="gemini", gemini_api_key="second")
+    )
+    assert len(calls) == 4
 
 
 def test_model_probe_treats_transport_errors_as_unreachable(monkeypatch):

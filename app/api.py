@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -24,6 +25,12 @@ structlog.configure(
     processors=[merge_contextvars, structlog.processors.TimeStamper(fmt="iso"), structlog.processors.JSONRenderer()],
 )
 logger = structlog.get_logger()
+
+REQUEST_ID_PATTERN = re.compile(r"\A[A-Za-z0-9._:-]{1,128}\Z")
+
+
+def _request_id(raw: str | None) -> str:
+    return raw if raw and REQUEST_ID_PATTERN.match(raw) else str(uuid.uuid4())
 
 
 @lru_cache
@@ -123,7 +130,7 @@ async def unexpected_error_handler(_: Request, exc: Exception) -> JSONResponse:
 
 @app.middleware("http")
 async def request_logging(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    request_id = _request_id(request.headers.get("X-Request-ID"))
     clear_contextvars()
     bind_contextvars(request_id=request_id)
     started = time.perf_counter()

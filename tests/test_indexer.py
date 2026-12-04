@@ -1,11 +1,9 @@
-from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
 from app.config import Settings
-from app.indexer import index_documents, make_chunk_id, parse_markdown
+from app.indexer import index_documents, load_manifest, make_chunk_id, parse_markdown
 
 
 def test_make_chunk_id_includes_collection():
@@ -42,94 +40,114 @@ class _FakeEmbeddings:
         return [[0.1] for _ in texts]
 
 
-class _FakeStore:
-    def __init__(self, order: list[str] | None = None):
-        self.ids = []
-        self.texts = []
-        self.order = order
+def _patch(monkeypatch, indexer, settings, order=None, write=None):
+    monkeypatch.setattr(indexer, "get_settings", lambda: settings)
+    monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings(order)))
 
-    def add_embeddings(self, texts, embeddings, metadatas, ids):
-        if self.order is not None:
-            self.order.append("upsert")
-        self.ids = list(ids)
-        self.texts = list(texts)
+    def fake_build_store(settings, embeddings):
+        if order is not None:
+            order.append("store")
+
+    monkeypatch.setattr(indexer, "build_vector_store", fake_build_store)
+    if write is not None:
+        monkeypatch.setattr(indexer, "write_index", write)
 
 
 def test_indexing_same_documents_in_different_collections_keeps_distinct_ids(monkeypatch, tmp_path: Path):
     from app import indexer
 
     settings = _write_filing(tmp_path)
-    monkeypatch.setattr(indexer, "get_settings", lambda: settings)
-    monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings()))
-    stores = {}
+    captured = []
 
-    def fake_build_vector_store(settings, embeddings):
-        from app.storage import collection_name
+    def fake_write(settings, **kwargs):
+        captured.append(tuple(kwargs["ids"]))
+        return 0
 
-        collection = collection_name(settings)
-        stores.setdefault(collection, _FakeStore())
-        return stores[collection]
-
-    monkeypatch.setattr(indexer, "build_vector_store", fake_build_vector_store)
-    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
-    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
+    _patch(monkeypatch, indexer, settings, write=fake_write)
 
     index_documents()
     settings.ollama_embedding_model = "different-embedding-model"
     index_documents()
 
-    assert len(stores) == 2
-    assert all(len(store.ids) == 1 for store in stores.values())
-    assert len({next(iter(store.ids)) for store in stores.values()}) == 2
+    assert len(captured) == 2
+    assert len(set(captured)) == 2
+    assert all(len(ids) == 1 for ids in captured)
 
 
 def test_indexing_prunes_only_the_chunks_of_processed_documents(monkeypatch, tmp_path: Path):
     from app import indexer
 
     settings = _write_filing(tmp_path)
-    store = _FakeStore()
-    per_document = []
-    global_prune = Mock()
-    monkeypatch.setattr(indexer, "get_settings", lambda: settings)
-    monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings()))
-    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings: store)
-    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
-    monkeypatch.setattr(
-        indexer,
-        "delete_stale_document_chunks",
-        lambda settings, document_id, ids: per_document.append((document_id, list(ids))) or 0,
-    )
-    monkeypatch.setattr(indexer, "delete_stale_chunks", global_prune)
+    captured = {}
 
-    index_documents()
+    def fake_write(settings, **kwargs):
+        captured.update(kwargs)
+        return 3
 
-    assert per_document == [("filing", store.ids)]
-    global_prune.assert_not_called()
+    _patch(monkeypatch, indexer, settings, write=fake_write)
+
+    result = index_documents()
+
+    assert captured["prune"] is False
+    assert captured["ids_by_document"] == {"filing": captured["ids"]}
+    assert result == {"documents": 1, "chunks_indexed": 1, "chunks_pruned": 3}
 
 
-def test_reset_upserts_before_pruning_without_dropping_the_collection(monkeypatch, tmp_path: Path):
+def test_indexing_embeds_and_prepares_storage_before_writing(monkeypatch, tmp_path: Path):
     from app import indexer
 
     settings = _write_filing(tmp_path)
     order = []
-    store = _FakeStore(order)
-    pruned = []
-    monkeypatch.setattr(indexer, "get_settings", lambda: settings)
-    monkeypatch.setattr(indexer, "build_models", lambda _: (None, _FakeEmbeddings(order)))
-    monkeypatch.setattr(
-        indexer, "build_vector_store", lambda settings, embeddings: order.append("store") or store
-    )
-    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
-    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
-    monkeypatch.setattr(
-        indexer, "delete_stale_chunks", lambda settings, ids: pruned.append(list(ids)) or 0
-    )
+
+    def fake_write(settings, **kwargs):
+        order.append("write")
+        return 0
+
+    _patch(monkeypatch, indexer, settings, order=order, write=fake_write)
+
+    index_documents()
+
+    assert order == ["embed", "store", "write"]
+
+
+def test_reset_requires_a_matching_manifest(monkeypatch, tmp_path: Path):
+    from app import indexer
+
+    settings = _write_filing(tmp_path)
+    _patch(monkeypatch, indexer, settings, write=lambda settings, **kwargs: 0)
+
+    with pytest.raises(ValueError, match="manifest"):
+        index_documents(prune=True)
+
+    (tmp_path / "MANIFEST").write_text("other.md\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Manifest mismatch"):
+        index_documents(prune=True)
+
+
+def test_reset_with_a_matching_manifest_requests_a_global_prune(monkeypatch, tmp_path: Path):
+    from app import indexer
+
+    settings = _write_filing(tmp_path)
+    (tmp_path / "MANIFEST").write_text("filing.md\n", encoding="utf-8")
+    captured = {}
+
+    def fake_write(settings, **kwargs):
+        captured.update(kwargs)
+        return 1
+
+    _patch(monkeypatch, indexer, settings, write=fake_write)
 
     result = index_documents(prune=True)
 
-    assert order == ["embed", "store", "upsert"]
-    assert pruned == [store.ids]
-    assert result["chunks_pruned"] == 0
+    assert captured["prune"] is True
+    assert result["chunks_pruned"] == 1
+
+
+def test_load_manifest_ignores_comments_and_blank_lines(tmp_path: Path):
+    manifest = tmp_path / "MANIFEST"
+    manifest.write_text("# comment\n\nfiling.md\n other.md \n", encoding="utf-8")
+
+    assert load_manifest(manifest) == {"filing.md", "other.md"}
 
 
 def test_indexing_embeds_in_bounded_batches(monkeypatch, tmp_path: Path):
@@ -154,18 +172,22 @@ def test_indexing_embeds_in_bounded_batches(monkeypatch, tmp_path: Path):
             batch_sizes.append(len(texts))
             return [[0.1] for _ in texts]
 
-    store = _FakeStore()
+    captured = {}
+
+    def fake_write(settings, **kwargs):
+        captured.update(kwargs)
+        return 0
+
     monkeypatch.setattr(indexer, "get_settings", lambda: settings)
     monkeypatch.setattr(indexer, "build_models", lambda _: (None, BatchEmbeddings()))
-    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings: store)
-    monkeypatch.setattr(indexer, "index_lock", lambda settings: nullcontext())
-    monkeypatch.setattr(indexer, "delete_stale_document_chunks", lambda settings, document_id, ids: 0)
+    monkeypatch.setattr(indexer, "build_vector_store", lambda settings, embeddings: None)
+    monkeypatch.setattr(indexer, "write_index", fake_write)
 
     result = index_documents()
 
     assert len(batch_sizes) > 1
     assert max(batch_sizes) <= indexer.EMBED_BATCH_SIZE
-    assert sum(batch_sizes) == result["chunks_indexed"] == len(store.ids)
+    assert sum(batch_sizes) == result["chunks_indexed"] == len(captured["ids"])
 
 
 def test_parse_markdown_accepts_utf8_bom(tmp_path: Path):
@@ -184,4 +206,24 @@ def test_parse_markdown_rejects_empty_required_field(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Missing or empty"):
+        parse_markdown(filing)
+
+
+def test_parse_markdown_rejects_duplicate_fields(tmp_path: Path):
+    filing = tmp_path / "duplicate.md"
+    filing.write_text(
+        "---\nticker: NVDA\nticker: AMD\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\nBody",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate frontmatter"):
+        parse_markdown(filing)
+
+
+def test_parse_markdown_rejects_malformed_lines(tmp_path: Path):
+    filing = tmp_path / "malformed.md"
+    filing.write_text(
+        "---\nticker: NVDA\nperiod FY2025\n---\nBody",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Malformed frontmatter"):
         parse_markdown(filing)
