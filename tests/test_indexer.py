@@ -122,6 +122,15 @@ def test_reset_embeds_before_deleting_the_collection(monkeypatch, tmp_path: Path
     assert pruned == []
 
 
+def test_parse_markdown_accepts_utf8_bom(tmp_path: Path):
+    filing = tmp_path / "filing.md"
+    filing.write_bytes(
+        b"\xef\xbb\xbf---\nticker: nvda\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n\nExcerpt."
+    )
+    doc = parse_markdown(filing)
+    assert doc.metadata["ticker"] == "NVDA"
+
+
 def test_parse_markdown_rejects_empty_required_field(tmp_path: Path):
     filing = tmp_path / "empty.md"
     filing.write_text(

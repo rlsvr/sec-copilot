@@ -13,7 +13,7 @@ from app.storage import build_vector_store, collection_name, delete_stale_chunks
 
 
 def parse_markdown(path: Path) -> Document:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     match = re.match(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)(.*)\Z", text, re.DOTALL)
     if not match:
         raise ValueError(f"Missing YAML frontmatter: {path}")
