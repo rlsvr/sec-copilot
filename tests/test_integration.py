@@ -2,12 +2,12 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.documents import Document
 
-from app.api import app, get_rag_service
+from app.api import app
 from app.config import get_settings
+from app.indexer import index_documents, make_chunk_id
 from app.providers import build_models
-from app.storage import build_vector_store
+from app.storage import build_vector_store, collection_name
 
 
 @pytest.mark.integration
@@ -24,42 +24,52 @@ def test_real_rag_api():
 
 
 @pytest.mark.integration
-def test_model_collections_keep_the_same_filing():
+def test_model_collections_keep_the_same_filing(tmp_path, monkeypatch):
     if os.getenv("RUN_INTEGRATION_TESTS") != "1":
         pytest.skip("Set RUN_INTEGRATION_TESTS=1 to call the configured services")
 
-    settings = get_settings()
-    document = Document(
-        page_content="Collection isolation integration check.",
-        metadata={"document_id": "collection-isolation-check", "ticker": "NVDA"},
-    )
-    if settings.llm_provider == "gemini" and not settings.gemini_api_key:
-        pytest.skip("Gemini integration requires GEMINI_API_KEY")
+    base = get_settings()
+    configurations = [base.model_copy(deep=True)]
+    if base.llm_provider == "gemini":
+        if not base.gemini_api_key:
+            pytest.skip("Gemini integration requires GEMINI_API_KEY")
+        alternate = base.model_copy(deep=True)
+        alternate.llm_provider = "ollama"
+    else:
+        alternate = base.model_copy(deep=True)
+        alternate.ollama_embedding_model = f"{base.ollama_embedding_model}:collection-test"
+    configurations.append(alternate)
 
-    original_provider = settings.llm_provider
-    original_ollama_model = settings.ollama_embedding_model
-    original_gemini_model = settings.gemini_embedding_model
-    stores = []
+    monkeypatch.setattr("app.config.ROOT_DIR", tmp_path)
+    (tmp_path / "filings").mkdir()
+    (tmp_path / "filings" / "collection-isolation-check.md").write_text(
+        "---\nticker: NVDA\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n"
+        "Collection isolation integration check.",
+        encoding="utf-8",
+    )
+
+    indexed_ids = []
+    snapshots = {}
     try:
-        for provider, model in (("ollama", original_ollama_model), ("gemini", original_gemini_model)):
-            settings.llm_provider = provider
-            if provider == "ollama":
-                settings.ollama_embedding_model = model
-            else:
-                settings.gemini_embedding_model = model
+        for settings in configurations:
+            monkeypatch.setattr("app.indexer.get_settings", lambda settings=settings: settings)
+            monkeypatch.setattr("app.indexer.build_models", lambda _, settings=settings: build_models(settings))
             _, embeddings = build_models(settings)
+            collection = collection_name(settings)
+            chunk_id = make_chunk_id(
+                collection, "collection-isolation-check", 0, "Collection isolation integration check."
+            )
+            indexed_ids.append((settings, chunk_id))
+            result = index_documents()
+            assert result == {"documents": 1, "chunks_indexed": 1}
             store = build_vector_store(settings, embeddings)
-            store.add_documents([document], ids=[f"integration-{provider}-{model}"])
-            result = store.similarity_search("Collection isolation integration check", k=1)
-            assert result and result[0].metadata["document_id"] == "collection-isolation-check"
-            stores.append(store)
+            found = store.similarity_search("Collection isolation integration check", k=1)
+            assert found and found[0].metadata["document_id"] == "collection-isolation-check"
+            snapshots[collection] = found[0].page_content
     finally:
-        settings.llm_provider = original_provider
-        settings.ollama_embedding_model = original_ollama_model
-        settings.gemini_embedding_model = original_gemini_model
-    get_rag_service.cache_clear()
-    assert len(stores) == 2
-    for store in stores:
-        result = store.similarity_search("Collection isolation integration check", k=1)
-        assert result and result[0].metadata["document_id"] == "collection-isolation-check"
-        assert result[0].page_content == document.page_content
+        for settings, chunk_id in indexed_ids:
+            store = build_vector_store(settings, build_models(settings)[1])
+            store.delete(ids=[chunk_id], collection_only=True)
+
+    assert len(snapshots) == 2
+    assert all(content == "Collection isolation integration check." for content in snapshots.values())
