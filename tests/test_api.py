@@ -54,6 +54,17 @@ def test_ready_requires_a_reachable_model():
         app.dependency_overrides.clear()
 
 
+def test_ready_reports_an_empty_index_as_degraded():
+    app.dependency_overrides[get_index_status_provider] = lambda: lambda: True
+    app.dependency_overrides[get_model_status_provider] = lambda: lambda: True
+    try:
+        response = client.get("/ready")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "index": "empty", "model": "unknown"}
+
+
 def test_ready_reports_an_unreachable_model():
     app.dependency_overrides[get_index_status_provider] = lambda: lambda: False
     app.dependency_overrides[get_model_status_provider] = lambda: lambda: False
@@ -169,6 +180,32 @@ def test_storage_error_is_service_unavailable():
         app.dependency_overrides.clear()
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "storage_error"
+
+
+def test_unexpected_error_keeps_the_request_id_and_is_logged(monkeypatch):
+    from app import api
+
+    logger = Mock()
+    monkeypatch.setattr(api, "logger", logger)
+
+    def fail():
+        raise RuntimeError("boom")
+
+    app.dependency_overrides[get_rag_service_provider] = lambda: fail
+    try:
+        response = client.post(
+            "/api/v1/ask",
+            json={"question": "Question"},
+            headers={"X-Request-ID": "unhandled-500"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "unhandled-500"
+    assert response.json()["error"]["code"] == "internal_error"
+    assert logger.exception.call_count == 1
+    assert any(call.args[0] == "http_request" for call in logger.info.call_args_list)
 
 
 def test_valid_request_id_is_echoed():

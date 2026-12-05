@@ -135,7 +135,15 @@ async def request_logging(request: Request, call_next):
     bind_contextvars(request_id=request_id)
     started = time.perf_counter()
     try:
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # The generic exception handler runs outside this middleware and cannot attach the request ID.
+            logger.exception("unhandled_error", error_type=type(exc).__name__)
+            response = JSONResponse(
+                status_code=500,
+                content={"error": {"code": "internal_error", "message": "An internal error occurred."}},
+            )
         response.headers["X-Request-ID"] = request_id
         logger.info(
             "http_request",
@@ -167,7 +175,12 @@ def ready(
             status_code=503,
             content={"status": "degraded", "index": "unavailable", "model": "unknown"},
         )
-    index = "empty" if empty else "ready"
+    if empty:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "index": "empty", "model": "unknown"},
+        )
+    index = "ready"
     if not model_ok():
         return JSONResponse(
             status_code=503,

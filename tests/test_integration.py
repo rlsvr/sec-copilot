@@ -1,12 +1,16 @@
 import os
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
+from app import storage
 from app.api import app
 from app.config import get_settings
+from app.errors import StorageError
 from app.indexer import index_documents, make_chunk_id
-from app.storage import build_vector_store, collection_name
+from app.storage import build_vector_store, collection_name, write_index
 
 
 class _FakeEmbeddings:
@@ -41,6 +45,96 @@ def test_real_rag_api():
         )
     assert response.status_code == 200
     assert response.json()["sources"]
+
+
+def _write_index_settings(prefix: str):
+    settings = get_settings().model_copy(deep=True)
+    settings.llm_provider = "ollama"
+    settings.ollama_embedding_model = f"{prefix}-{uuid.uuid4().hex}"
+    return settings
+
+
+def _stored_ids(settings) -> set[str]:
+    with storage._engine(settings.database_url, settings.db_statement_timeout_ms).connect() as conn:
+        return set(
+            conn.execute(
+                text(
+                    "SELECT e.id FROM langchain_pg_embedding e "
+                    "JOIN langchain_pg_collection c ON c.uuid = e.collection_id "
+                    "WHERE c.name = :name"
+                ),
+                {"name": collection_name(settings)},
+            ).scalars()
+        )
+
+
+@pytest.mark.integration
+def test_write_index_prunes_replaced_and_removed_documents():
+    if os.getenv("RUN_INTEGRATION_TESTS") != "1":
+        pytest.skip("Set RUN_INTEGRATION_TESTS=1 to call the configured services")
+
+    settings = _write_index_settings("write-prune")
+    store = build_vector_store(settings, _FakeEmbeddings())
+    vector = [0.1] * _FakeEmbeddings.dimensions
+    try:
+        write_index(
+            settings,
+            texts=["a one", "a two", "b one"],
+            vectors=[vector] * 3,
+            metadatas=[{"document_id": "doc-a"}, {"document_id": "doc-a"}, {"document_id": "doc-b"}],
+            ids=["a-one", "a-two", "b-one"],
+            ids_by_document={"doc-a": ["a-one", "a-two"], "doc-b": ["b-one"]},
+        )
+
+        pruned = write_index(
+            settings,
+            texts=["a three"],
+            vectors=[vector],
+            metadatas=[{"document_id": "doc-a"}],
+            ids=["a-three"],
+            ids_by_document={"doc-a": ["a-three"]},
+            prune=True,
+        )
+
+        assert pruned == 3
+        assert _stored_ids(settings) == {"a-three"}
+    finally:
+        store.delete_collection()
+
+
+@pytest.mark.integration
+def test_write_index_rolls_back_when_pruning_fails(monkeypatch):
+    if os.getenv("RUN_INTEGRATION_TESTS") != "1":
+        pytest.skip("Set RUN_INTEGRATION_TESTS=1 to call the configured services")
+
+    settings = _write_index_settings("write-rollback")
+    store = build_vector_store(settings, _FakeEmbeddings())
+    vector = [0.1] * _FakeEmbeddings.dimensions
+    try:
+        write_index(
+            settings,
+            texts=["old one", "old two"],
+            vectors=[vector, vector],
+            metadatas=[{"document_id": "doc-a"}, {"document_id": "doc-a"}],
+            ids=["old-one", "old-two"],
+            ids_by_document={"doc-a": ["old-one", "old-two"]},
+        )
+        monkeypatch.setattr(storage, "_DELETE_STALE_CHUNKS", text("SELECT 1 / 0"))
+
+        with pytest.raises(StorageError):
+            write_index(
+                settings,
+                texts=["new one"],
+                vectors=[vector],
+                metadatas=[{"document_id": "doc-a"}],
+                ids=["new-one"],
+                ids_by_document={"doc-a": ["new-one"]},
+                prune=True,
+            )
+
+        assert _stored_ids(settings) == {"old-one", "old-two"}
+    finally:
+        store.delete_collection()
 
 
 @pytest.mark.integration

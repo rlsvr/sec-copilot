@@ -40,7 +40,10 @@ def parse_markdown(path: Path) -> Document:
         raise ValueError(f"Missing or empty frontmatter fields in {path}")
     metadata["ticker"] = metadata["ticker"].upper()
     metadata["document_id"] = path.stem
-    return Document(page_content=body.strip(), metadata=metadata)
+    body = body.strip()
+    if not body:
+        raise ValueError(f"Empty filing body: {path}")
+    return Document(page_content=body, metadata=metadata)
 
 
 def load_manifest(path: Path) -> set[str]:

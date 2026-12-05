@@ -54,7 +54,7 @@ curl -sS http://127.0.0.1:8000/api/v1/ask \
 
 - `POST /api/v1/ask`: `question` (required), `ticker` (optional, normalized to uppercase). Returns `200` with `answer` and `sources` (empty `sources` when nothing clears `RETRIEVAL_SCORE_THRESHOLD`).
 - `GET /health`: liveness (`{"status":"ok"}`); used by the Docker healthcheck.
-- `GET /ready`: checks DB/active collection (`ready` / `empty` / `unavailable`) and provider model capability (`reachable` / `unreachable`, 10s cache). Returns `503` when degraded.
+- `GET /ready`: checks DB/active collection (`ready` / `empty` / `unavailable`) and provider model capability (`reachable` / `unreachable`, 10s cache). Returns `503` when the index is empty or the service is degraded.
 - Error codes: `422` validation (`invalid_request`), `502` provider failure (`model_error`), `503` DB/storage failure (`storage_error`), `504` timeout (`model_timeout`).
 
 Response and error shapes:

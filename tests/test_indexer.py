@@ -199,18 +199,24 @@ def test_parse_markdown_accepts_utf8_bom(tmp_path: Path):
     assert doc.metadata["ticker"] == "NVDA"
 
 
-def test_indexing_rejects_an_empty_filing_body(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("prune", [False, True])
+def test_indexing_rejects_an_empty_filing_beside_a_valid_one(monkeypatch, tmp_path: Path, prune):
     from app import indexer
 
+    settings = _write_filing(tmp_path)
     (tmp_path / "empty.md").write_text(
         "---\nticker: NVDA\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n\n",
         encoding="utf-8",
     )
-    settings = Settings(_env_file=None, documents_dir=tmp_path, llm_provider="ollama")
-    _patch(monkeypatch, indexer, settings, write=lambda settings, **kwargs: 0)
+    if prune:
+        (tmp_path / "MANIFEST").write_text("filing.md\nempty.md\n", encoding="utf-8")
+    written = []
+    _patch(monkeypatch, indexer, settings, write=lambda settings, **kwargs: written.append(kwargs) or 0)
 
-    with pytest.raises(ValueError, match="empty filing bodies"):
-        index_documents()
+    with pytest.raises(ValueError, match="Empty filing body"):
+        index_documents(prune=prune)
+
+    assert written == []
 
 
 def test_parse_markdown_rejects_empty_required_field(tmp_path: Path):
