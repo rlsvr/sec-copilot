@@ -83,10 +83,15 @@ def index_documents(prune: bool = False, manifest: Path | None = None) -> dict[s
         # An empty body yields no chunks, and an empty write would fail in PostgreSQL.
         raise ValueError("No chunks produced; check for empty filing bodies")
     collection = collection_name(settings)
-    for index, chunk in enumerate(chunks):
+    # Index per document, so adding an earlier-sorting filing does not renumber other filings' chunks.
+    counters: dict[str, int] = {}
+    for chunk in chunks:
+        document_id = chunk.metadata["document_id"]
+        index = counters.get(document_id, 0)
+        counters[document_id] = index + 1
         chunk.metadata["chunk_id"] = make_chunk_id(
             collection,
-            chunk.metadata["document_id"],
+            document_id,
             index,
             chunk.page_content,
         )

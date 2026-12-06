@@ -219,6 +219,45 @@ def test_indexing_rejects_an_empty_filing_beside_a_valid_one(monkeypatch, tmp_pa
     assert written == []
 
 
+def test_chunk_ids_are_per_document_so_adding_a_filing_does_not_renumber_others(monkeypatch, tmp_path: Path):
+    from app import indexer
+
+    body = "Supplier concentration risk. " * 40
+    (tmp_path / "a-first.md").write_text(
+        "---\nticker: AMD\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n" + body,
+        encoding="utf-8",
+    )
+    (tmp_path / "b-second.md").write_text(
+        "---\nticker: NVDA\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\nShort filing.",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        documents_dir=tmp_path,
+        llm_provider="ollama",
+        chunk_size=100,
+        chunk_overlap=0,
+    )
+    captured = {}
+
+    def fake_write(settings, **kwargs):
+        captured["ids_by_document"] = {k: list(v) for k, v in kwargs["ids_by_document"].items()}
+        return 0
+
+    _patch(monkeypatch, indexer, settings, write=fake_write)
+    index_documents()
+    before = captured["ids_by_document"]["b-second"]
+
+    # A new filing that sorts first gains chunks; the other filing's IDs must not change.
+    (tmp_path / "a-another.md").write_text(
+        "---\nticker: AAPL\nfiling_type: 10-K\nperiod: FY2025\nsection: Risks\n---\n" + body,
+        encoding="utf-8",
+    )
+    index_documents()
+
+    assert captured["ids_by_document"]["b-second"] == before
+
+
 def test_parse_markdown_rejects_empty_required_field(tmp_path: Path):
     filing = tmp_path / "empty.md"
     filing.write_text(

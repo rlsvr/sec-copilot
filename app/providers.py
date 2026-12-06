@@ -1,6 +1,7 @@
 import hashlib
 import http.client
 import json
+import threading
 import time
 import urllib.request
 from typing import Any
@@ -18,6 +19,15 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 class _TimeoutEmbeddingClient:
+    """Add a default timeout to SDK calls that accept a ``timeout`` kwarg.
+
+    shortcut: langchain-google-genai has no timeout option for embeddings (its
+    ``request_options`` field is unused in 2.1.x), so this wraps the SDK client.
+    Drop the wrapper when the package accepts a timeout directly; the test
+    ``test_gemini_embeddings_pass_timeout_to_sdk`` will fail loudly if the
+    underlying call signature stops accepting ``timeout``.
+    """
+
     def __init__(self, client: Any, timeout: float):
         self._client = client
         self._timeout = timeout
@@ -103,6 +113,8 @@ def _probe_models(settings: Settings) -> bool:
 
 
 _probe_cache: dict[tuple[str, ...], tuple[float, bool]] = {}
+# /ready calls this from the thread pool, so concurrent probes must not race on the dict.
+_probe_lock = threading.Lock()
 
 
 def model_reachable(settings: Settings) -> bool:
@@ -118,11 +130,16 @@ def model_reachable(settings: Settings) -> bool:
         hashlib.sha256(_gemini_key(settings).encode()).hexdigest()[:12],
     )
     now = time.monotonic()
-    cached = _probe_cache.get(key)
-    if cached and now - cached[0] < PROBE_CACHE_SECONDS:
-        return cached[1]
+    with _probe_lock:
+        cached = _probe_cache.get(key)
+        if cached and now - cached[0] < PROBE_CACHE_SECONDS:
+            return cached[1]
     reachable = _probe_models(settings)
-    _probe_cache[key] = (now, reachable)
+    with _probe_lock:
+        # Only one key per process in practice; evict stale entries so keys cannot grow forever.
+        for stale in [k for k, (at, _) in _probe_cache.items() if now - at >= PROBE_CACHE_SECONDS]:
+            del _probe_cache[stale]
+        _probe_cache[key] = (now, reachable)
     return reachable
 
 
