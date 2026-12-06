@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any, TypedDict
 
 from langchain_core.documents import Document
@@ -7,9 +8,16 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.vectorstores import VectorStore
 from langgraph.graph import END, START, StateGraph
 
-from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
+from app.errors import (
+    ModelInvocationError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+    RagError,
+    StorageError,
+)
 
 TIMEOUT_CLASS_NAMES = {"TimeoutError", "TimeoutException", "DeadlineExceeded"}
+RATE_LIMIT_CLASS_NAMES = {"ResourceExhausted", "TooManyRequests", "RateLimitError"}
 
 
 def _format_context(documents: list[Document]) -> str:
@@ -25,14 +33,17 @@ def _format_context(documents: list[Document]) -> str:
 
 
 def _is_timeout(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if any(base.__name__ in TIMEOUT_CLASS_NAMES for base in type(current).__mro__):
+    return _in_chain(exc, lambda current: any(base.__name__ in TIMEOUT_CLASS_NAMES for base in type(current).__mro__))
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    def matches(current: BaseException) -> bool:
+        if any(base.__name__ in RATE_LIMIT_CLASS_NAMES for base in type(current).__mro__):
             return True
-        current = current.__cause__ or current.__context__
-    return False
+        # Google and HTTP client errors expose the status either as `code` or `status_code`.
+        return 429 in {getattr(current, "code", None), getattr(current, "status_code", None)}
+
+    return _in_chain(exc, matches)
 
 
 class RagState(TypedDict, total=False):
@@ -40,6 +51,27 @@ class RagState(TypedDict, total=False):
     ticker: str | None
     documents: list[Document]
     answer: str
+
+
+def _in_chain(exc: BaseException, predicate: Callable[[BaseException], bool]) -> bool:
+    """Walk the exception's cause/context chain, since providers wrap the original error."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if predicate(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _model_failure(action: str, exc: BaseException) -> RagError:
+    """Map a provider exception to a timeout, rate-limit or generic invocation error."""
+    if _is_timeout(exc):
+        return ModelTimeoutError(f"{action} timed out")
+    if _is_rate_limit(exc):
+        return ModelRateLimitError(f"{action} was rate limited")
+    return ModelInvocationError(f"{action} failed")
 
 
 class RagService:
@@ -86,9 +118,7 @@ class RagService:
         try:
             query_vector = self.embeddings.embed_query(state["question"])
         except Exception as exc:
-            if _is_timeout(exc):
-                raise ModelTimeoutError("Embedding request timed out") from exc
-            raise ModelInvocationError("Embedding request failed") from exc
+            raise _model_failure("Embedding request", exc) from exc
         try:
             scored = self.vector_store.similarity_search_with_score_by_vector(
                 query_vector, k=self.top_k, filter=filters
@@ -113,9 +143,7 @@ class RagService:
                 {"context": context, "question": state["question"]}
             )
         except Exception as exc:
-            if _is_timeout(exc):
-                raise ModelTimeoutError("Model request timed out") from exc
-            raise ModelInvocationError("Model request failed") from exc
+            raise _model_failure("Model request", exc) from exc
         content = response.content
         if isinstance(content, list):
             content = "".join(

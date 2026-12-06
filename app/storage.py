@@ -1,5 +1,6 @@
 import hashlib
 import json
+import threading
 from functools import lru_cache
 from typing import Any
 
@@ -16,6 +17,8 @@ POOL_SIZE = 10
 MAX_OVERFLOW = 30  # plus POOL_SIZE covers the default 40-thread request pool
 POOL_TIMEOUT_SECONDS = 10
 CONNECT_TIMEOUT_SECONDS = 5
+
+_store_lock = threading.Lock()
 
 
 def collection_name(settings: Settings) -> str:
@@ -165,12 +168,15 @@ def write_index(
 
 def build_vector_store(settings: Settings, embeddings: Embeddings) -> PGVector:
     try:
-        return PGVector(
-            embeddings=embeddings,
-            collection_name=collection_name(settings),
-            connection=_engine(settings.database_url, settings.db_statement_timeout_ms),
-            use_jsonb=True,
-            distance_strategy=DistanceStrategy.COSINE,
-        )
+        # langchain_postgres registers its ORM classes on first construction without a
+        # lock, so concurrent first calls raise "Table already defined". Serialize it.
+        with _store_lock:
+            return PGVector(
+                embeddings=embeddings,
+                collection_name=collection_name(settings),
+                connection=_engine(settings.database_url, settings.db_statement_timeout_ms),
+                use_jsonb=True,
+                distance_strategy=DistanceStrategy.COSINE,
+            )
     except Exception as exc:
         raise StorageError("Vector store initialization failed") from exc

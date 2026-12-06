@@ -87,3 +87,36 @@ def test_write_index_rejects_mismatched_input_lengths():
             ids=["id"],
             ids_by_document={"document": ["id"]},
         )
+
+
+def test_build_vector_store_serializes_first_construction(monkeypatch):
+    """Concurrent first calls must not race on the SDK's ORM class registration."""
+    import concurrent.futures
+    import threading
+    import time
+
+    from app import storage
+
+    in_flight = 0
+    peak = 0
+    guard = threading.Lock()
+
+    class FakePGVector:
+        def __init__(self, **kwargs):
+            nonlocal in_flight, peak
+            with guard:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            time.sleep(0.01)  # widen the race window
+            with guard:
+                in_flight -= 1
+
+    monkeypatch.setattr(storage, "PGVector", FakePGVector)
+    monkeypatch.setattr(storage, "_engine", lambda *args: object())
+    settings = Settings(_env_file=None, llm_provider="ollama")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        stores = list(pool.map(lambda _: storage.build_vector_store(settings, object()), range(16)))
+
+    assert len(stores) == 16
+    assert peak == 1

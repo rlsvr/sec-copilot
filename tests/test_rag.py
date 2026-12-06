@@ -4,8 +4,8 @@ import pytest
 from langchain_core.documents import Document
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
-from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
-from app.rag import RagService, _format_context, _is_timeout
+from app.errors import ModelInvocationError, ModelRateLimitError, ModelTimeoutError, StorageError
+from app.rag import RagService, _format_context, _is_rate_limit, _is_timeout
 
 
 def test_retrieval_threshold_routes_to_no_results():
@@ -94,6 +94,36 @@ def test_model_failure_maps_to_invocation_error():
     service = RagService(store, embeddings, model, top_k=4, score_threshold=0.25)
     with pytest.raises(ModelInvocationError):
         service.ask("question")
+
+
+def test_model_rate_limit_maps_to_rate_limit_error():
+    from google.api_core.exceptions import ResourceExhausted
+
+    store = Mock()
+    embeddings = Mock()
+    embeddings.embed_query.return_value = [0.0]
+    store.similarity_search_with_score_by_vector.return_value = [
+        (Document(page_content="match", metadata={}), 0.1)
+    ]
+    model = FakeListChatModel(responses=["ok"])
+    model._generate = Mock(side_effect=ResourceExhausted("quota"))
+    service = RagService(store, embeddings, model, top_k=4, score_threshold=0.25)
+    with pytest.raises(ModelRateLimitError):
+        service.ask("question")
+
+
+def test_rate_limit_is_detected_through_a_wrapper_and_http_status():
+    from google.api_core.exceptions import ResourceExhausted
+
+    assert _is_rate_limit(ResourceExhausted("quota"))
+
+    class HttpError(Exception):
+        status_code = 429
+
+    wrapper = RuntimeError("wrapped")
+    wrapper.__cause__ = HttpError()
+    assert _is_rate_limit(wrapper)
+    assert not _is_rate_limit(RuntimeError("offline"))
 
 
 def test_prompt_treats_excerpts_as_untrusted():

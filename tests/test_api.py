@@ -9,7 +9,7 @@ from app.api import (
     get_model_status_provider,
     get_rag_service_provider,
 )
-from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
+from app.errors import ModelInvocationError, ModelRateLimitError, ModelTimeoutError, StorageError
 
 client = TestClient(app)
 
@@ -170,6 +170,17 @@ def test_model_error_returns_502():
         app.dependency_overrides.clear()
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "model_error"
+
+
+def test_model_rate_limit_returns_429():
+    override_rag(FakeRag(error=ModelRateLimitError("quota")))
+    try:
+        response = client.post("/api/v1/ask", json={"question": "Question"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "model_rate_limited"
+    assert response.headers["Retry-After"] == "60"
 
 
 def test_storage_error_is_service_unavailable():

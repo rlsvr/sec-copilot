@@ -10,5 +10,9 @@ class ModelInvocationError(RagError):
     pass
 
 
+class ModelRateLimitError(RagError):
+    """The provider refused the call because a quota or rate limit was hit."""
+
+
 class StorageError(RagError):
     pass

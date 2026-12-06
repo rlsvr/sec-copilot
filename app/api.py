@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from structlog.contextvars import bind_contextvars, clear_contextvars, merge_contextvars
 
 from app.config import get_settings
-from app.errors import ModelInvocationError, ModelTimeoutError, StorageError
+from app.errors import ModelInvocationError, ModelRateLimitError, ModelTimeoutError, StorageError
 from app.models import AskRequest, AskResponse, Source
 from app.providers import build_models, model_reachable
 from app.rag import RagService
@@ -98,6 +98,16 @@ async def model_timeout_handler(_: Request, exc: ModelTimeoutError) -> JSONRespo
     return JSONResponse(
         status_code=504,
         content={"error": {"code": "model_timeout", "message": "The model request timed out."}},
+    )
+
+
+@app.exception_handler(ModelRateLimitError)
+async def model_rate_limit_handler(_: Request, exc: ModelRateLimitError) -> JSONResponse:
+    logger.error("model_rate_limited", error_type=type(exc.__cause__ or exc).__name__, provider=get_settings().llm_provider)
+    return JSONResponse(
+        status_code=429,
+        content={"error": {"code": "model_rate_limited", "message": "The model provider rate limit was reached. Retry later."}},
+        headers={"Retry-After": "60"},
     )
 
 
