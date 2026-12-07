@@ -155,7 +155,8 @@ def build_models(settings: Settings) -> tuple[BaseChatModel, Embeddings]:
                 timeout=settings.model_timeout_seconds,
                 temperature=0,
                 max_retries=1,
-                max_output_tokens=1024,
+                # Thinking tokens count toward max_output_tokens on Gemini thinking models.
+                max_output_tokens=4096,
             ),
             _build_gemini_embeddings(settings, key),
         )

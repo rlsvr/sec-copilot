@@ -80,7 +80,7 @@ def test_gemini_chat_limits_output_tokens(monkeypatch):
 
     providers.build_models(settings)
 
-    assert captured["max_output_tokens"] == 1024
+    assert captured["max_output_tokens"] == 4096
 
 
 def test_model_reachable_requires_capable_models(monkeypatch):
