@@ -127,8 +127,14 @@ flowchart LR
 
 | Provider | Chat default | Embedding default | Trade-off |
 |---|---|---|---|
-| `ollama` (default) | `qwen2.5:3b` | `nomic-embed-text` | Local, zero API keys/billing; ~few GB RAM, runs on CPU at lower speed and quality (initial model pull needs internet). |
+| `ollama` (default) | `qwen2.5:3b` | `nomic-embed-text` | Local, zero API keys/billing; ~3–4 GB RAM total, runs on CPU at lower speed and quality (initial model pull needs internet). |
 | `gemini` | `gemini-3.5-flash` | `models/gemini-embedding-001` | Low-latency, cost-efficient hosted option; override `GEMINI_CHAT_MODEL` if your key uses another Flash model. |
+
+**Why these models:**
+
+- **Hosted (`gemini-3.5-flash` + `models/gemini-embedding-001`):** Grounded RAG answers synthesize and cite retrieved excerpts rather than relying on heavy open-ended reasoning, so a Flash-tier model hits the right latency-to-cost balance with reliable instruction following. Pairing it with `models/gemini-embedding-001` keeps chat and embeddings under one provider and API key.
+- **Local (`qwen2.5:3b` + `nomic-embed-text`):** Sized to run the full RAG pipeline on a standard laptop CPU (~3–4 GB RAM, no GPU or paid key). `qwen2.5:3b` is light enough for CPU inference while still following grounded-citation prompts; `nomic-embed-text` is a compact (~274 MB) embedding model with solid English retrieval quality. Both can be swapped via env vars (e.g., `gemma3:1b-it-qat` or `bge-m3`).
+- **Zero-code switching:** Changing `LLM_PROVIDER` or model names requires no code changes, and each provider + embedding model uses its own isolated pgvector collection so vector spaces never collide.
 
 Key environment variables (`.env.example` contains defaults, no secrets):
 
@@ -151,7 +157,7 @@ uv run pytest        # unit tests only (fakes, no DB or LLM calls)
 uv run ruff check .
 ```
 
-The default `uv run pytest` suite covers happy-path retrieval/generation, input validation (`422`), empty retrieval results (`200` with `sources: []`), and provider/storage errors and timeouts (`502`/`503`/`504`), plus indexer, config, and storage unit tests.
+The default `uv run pytest` suite covers happy-path retrieval/generation, input validation (`422`), empty retrieval results (`200` with `sources: []`), and provider/storage errors, rate limits, and timeouts (`429`/`502`/`503`/`504`), plus indexer, config, and storage unit tests.
 
 Live integration tests (against running PostgreSQL + indexed data + configured provider):
 
@@ -176,7 +182,7 @@ uv run python scripts/load_test.py --requests 20 --concurrency 5
 - **Scaling order:**
   1. Instrument per-stage latency, error rates, pool saturation, and provider throttling (retrieval vs. embedding vs. generation).
   2. Cap concurrent model calls (bounded concurrency / gateway rate limits) and add backoff/circuit breaking.
-  3. Move to end-to-end async ASGI clients, decouple ingestion onto a background worker queue, and scale stateless API replicas against shared PostgreSQL.
+  3. Move to end-to-end async ASGI clients, decouple ingestion onto a background worker queue, and scale stateless API replicas against shared PostgreSQL (sizing per-replica pools or fronting Postgres with PgBouncer).
 
 ## Known Limitations
 
@@ -184,4 +190,10 @@ uv run python scripts/load_test.py --requests 20 --concurrency 5
 - No independent claim verification—`sources` reflect retrieved excerpts, not proof of faithfulness.
 - Excerpts are delimited and marked untrusted in the prompt, which reduces but does not eliminate prompt injection.
 - `RETRIEVAL_SCORE_THRESHOLD` is uncalibrated on the small sample corpus; unrelated queries may still return chunks until evaluated on real data.
-- No authentication, rate limiting, metrics exporter, or frontend (Compose binds ports to loopback).
+- Stateless single-turn Q&A only; no conversation history, user management, authentication, rate limiting, metrics exporter, or frontend (Compose binds ports to loopback).
+
+## Next Steps
+
+- **Real corpus & retrieval calibration:** Ingest actual SEC EDGAR filings and calibrate `RETRIEVAL_SCORE_THRESHOLD`, chunking, and `RETRIEVAL_TOP_K` against a labeled evaluation set (`scripts/eval_retrieval.py`).
+- **Production hardening:** Add authentication, per-client rate limiting, and OpenTelemetry/Prometheus metrics for retrieval, embedding, and generation latency.
+- **Scale-out path:** Follow the [Concurrency & Scaling](#concurrency--scaling) steps—add pgvector HNSW/IVFFlat indexing as the corpus grows, move to async clients, and offload ingestion to background workers.
